@@ -329,6 +329,45 @@ function matchesSelector(node, selector) {
   return false
 }
 
+test('注入 relay 使用独立的滚动正文，其他注入来源保持原样', async () => {
+  const h = await harness('injected-card')
+  try {
+    h.client.apply(h.ctx)
+    const payload = '第一行 **Markdown 保持原文**\n' + '/very-long-path'.repeat(60) + '\n' + '长中文正文\n'.repeat(100)
+    const text = new FakeNode('pre')
+    text.setAttribute('data-context-text', '')
+    text.textContent = '<dsh-agent-message>{"senderSessionId":"session-sender"}</dsh-agent-message>\n\n' + payload
+    const body = new FakeNode()
+    body.setAttribute('data-context-injection-body', '')
+    body.setAttribute('data-context-form', 'relay')
+    body.appendChild(text)
+    const other = new FakeNode()
+    other.setAttribute('data-context-injection-body', '')
+    other.setAttribute('data-context-form', 'relay')
+    const otherText = new FakeNode('pre')
+    otherText.setAttribute('data-context-text', '')
+    otherText.textContent = 'Other plugin relay'
+    other.appendChild(otherText)
+    const added = { addedNodes: [body, other], removedNodes: [] }
+    h.observers[0].callback([added])
+    h.observers[0].callback([added]) // The protocol header has already been removed.
+
+    assert.equal(text.textContent, payload)
+    assert.equal(body.getAttribute('data-agent-msg-relay-card'), 'true')
+    assert.equal(body.hasAttribute('data-turn-trigger'), false)
+    assert.equal(text.getAttribute('tabindex'), '0')
+    assert.equal(body.querySelectorAll('[data-context-relay-sender]').length, 1)
+    const sender = body.querySelector('[data-context-relay-sender]')
+    assert.equal(sender.getAttribute('role'), 'link')
+    assert.equal(sender.dataset.agentMsgSessionId, 'session-sender')
+    assert.equal(other.hasAttribute('data-agent-msg-relay-card'), false)
+    assert.equal(otherText.hasAttribute('tabindex'), false)
+    assert.equal(otherText.textContent, 'Other plugin relay')
+  } finally {
+    await h.restore()
+  }
+})
+
 test('0.2.x turn-trigger 里的 relay 被剥离协议头并补出发送方链接', async () => {
   const h = await harness('trigger')
   try {
@@ -351,6 +390,7 @@ test('0.2.x turn-trigger 里的 relay 被剥离协议头并补出发送方链接
 
     assert.equal(text.textContent, '端到端正文')
     assert.equal(text.dataset.agentMsgRelayBody, 'true')
+    assert.equal(text.hasAttribute('tabindex'), false)
     assert.equal(row.getAttribute('data-agent-msg-relay-card'), 'true')
     const line = content.children.find((child) => child.hasAttribute?.('data-context-relay-sender') === true)
     assert.ok(line, 'sender line must be inserted above the relay body')
