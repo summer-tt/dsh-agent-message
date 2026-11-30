@@ -19,7 +19,7 @@
 3. Harness 原生 Session Reference 拥有 `@` 会话选择和有界只读快照；Plugin Client 只拥有 relay 显示投影、发送方跳转和插件设置；
 4. `@` 会读取一份由 Harness 标记为不可信的有界快照，但不会自动发送消息或唤醒目标；
 5. 消息使用 Harness 原生 `UserMessage` 和原生 `MessageId`，不建立第二套消息系统；
-6. 普通消息默认 `followup`；`steer` 和 `inject` 只在用户或已授权编排明确选择时使用；
+6. 省略模式时，运行中的目标用 `steer`，空闲或离线的目标用 `followup`。
 7. 一次通信不得归档、卸载、隐藏或以其他方式改变目标 Session 的产品属性；
 8. 回执只证明传输事实，不证明目标任务已完成；
 9. 当前不设计自动请求/回复关联、自动回复链、广播或跨进程传输。
@@ -155,7 +155,7 @@ Harness 是以下事实的唯一 Owner：
 | 示例 | 语义 | 是否发送消息 |
 |---|---|---|
 | `@B 帮我分析他最新的对话结果` | 使用 Harness 提供的只读引用快照分析 | 否 |
-| `@B 告诉他最后提交 PR draft 就停止` | 定向发送新任务 | 是，默认 followup |
+| `@B 告诉他最后提交 PR draft 就停止` | 定向发送新任务 | 是，省略 `mode` 时按目标运行状态选择 |
 | `@B 立即纠正当前错误` | 介入运行中的任务 | 是，steer |
 | `@B 把这份资料补充给他，不要打断` | 补充运行中上下文 | 是，inject |
 
@@ -215,15 +215,10 @@ Relay 使用 Harness 原生 `UserMessage`：
 
 规则：
 
-1. 默认始终是 `followup`；
-2. 插件不得仅根据目标当前是 running 就自动改成 `steer` 或 `inject`；
-3. `steer` 和 `inject` 必须来自用户明确语义或已授权编排策略；
-4. 用户无需说出模式名；Agent 根据整句意图选择，无法判断时继续使用默认 `followup`；
-5. Host 在实际调用时再次校验目标确实为 running；Client 展示的状态只作参考；
-6. `steer` 不是取消正在执行的工具，而是在 Harness 可处理的最近步骤边界介入；
-7. `inject` 不“唤醒”目标，因为它只允许用于本来就在运行的目标；
-8. 离线目标只支持 `followup`，不对 `steer/inject` 自动降级。
-9. Host 拒绝不可用模式后，Agent 可在仍符合用户意图时重新调用 `followup`；这是新的显式调用，不是 Host 自动降级。
+1. 省略 `mode` 时，由 Host 在投递时读取目标运行状态。运行中的目标用 `steer`，空闲或离线的目标用 `followup`。
+2. Agent 根据用户意图指定模式。例如要求排入独立 turn 时指定 `followup`，只补充上下文时指定 `inject`。
+3. Host 校验目标是否支持显式指定的模式。向空闲或离线会话显式指定 `steer` 或 `inject` 时，Host 返回错误。Client 展示的状态只作参考。
+4. `steer` 在 Harness 可处理的最近步骤边界介入。`inject` 将上下文排入下一步骤，且不会唤醒目标。
 
 ## 8. Cold Session 与生命周期
 
@@ -300,7 +295,7 @@ Relay 本身既不要求回复，也不禁止回复。是否回传只由消息�
 从 Harness `0.2.1-rc.2` 起（`0.2.2-rc.1` 复核渲染路径未变），relay 的两种落点都由原生 Client 渲染，Plugin Client 只做叠加增强：
 
 - **context 行**：原生按 `source.form === "relay"` + `source.senderSessionId` 渲染 `[data-context-form="relay"]`、`[data-context-relay-sender]`、`[data-context-text]`。
-- **turn-trigger 行**：默认 `followup` 投递会开启新 turn，原生把它渲染为 `[data-turn-trigger="true"]` 的“收到执行请求”行；正文在展开后才挂载 `[data-context-text]`，原生不显示发送方。
+- **turn-trigger 行**：`followup` 投递会开启新 turn，原生把它渲染为 `[data-turn-trigger="true"]` 的“收到执行请求”行；正文在展开后才挂载 `[data-context-text]`，原生不显示发送方。
 
 插件在这两条路径上都只做三件增强：从正文中隐藏模型寻址用的 `<dsh-agent-message>` 协议首行、把发送方 Session ID 解析为标题并补出 `来自会话 · <名称>:` 行、提供可点击/键盘可达的会话跳转（`ctx.uiWorkspace.openSession`）。这些操作：
 
@@ -331,8 +326,8 @@ Host 端插件配置使用 Cordis `Config` 的 `.volatile()` 字段。Harness se
 3. 只有明确 `origin === "subagent"` 的真实子代理被过滤；
 4. `@B` 只触发 Harness 原生的有界只读快照，不发送、不唤醒 B；
 5. 用户未明确要求发送，且不存在已授权编排职责时，不调用消息工具；
-6. 新任务默认 `followup`，每条消息形成独立 FIFO turn；
-7. `steer/inject` 只接受 running 目标，且不会被插件自动选择；
+6. 省略模式时，运行中的目标用 `steer`，空闲或离线的目标用 `followup`。显式 `followup` 将消息排入独立的 FIFO turn。
+7. `steer` 和 `inject` 只接受运行中的目标。使用 `inject` 时必须显式指定。
 8. 每条 relay 只有一个 Harness 原生 MessageId；
 9. Agent 消息明确标记真实 sender Session，不能冒充真人授权；
 10. A 只报告可证明的投递状态，不代替 B 回答；

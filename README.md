@@ -23,7 +23,7 @@
 | 能力 | 说明 |
 |---|---|
 | `list_peer_agents` | 列出所有**可发送**的独立会话：未归档、排除真实子代理；普通 fork 保留。返回 id、标题、工作目录和运行状态 |
-| `send_agent_message` | 给指定会话 ID 发消息；默认使用 `followup` 创建独立的新 turn，离线时自动恢复后投递；显式支持 `followup`、`inject`、`steer` |
+| `send_agent_message` | 给指定会话 ID 发消息；默认对运行中的会话用 `steer`，对空闲或离线的会话用 `followup`。也可显式指定模式 |
 | `check_delivery` | 按需查询本会话发出的消息回执（pending/claimed/discarded/unknown）；发送成功时先返回 accepted，接纳前失败由工具错误表示；指定消息 ID 时支持重启后恢复查询 |
 | Harness 原生 `@` 会话引用 | 直接复用 Harness 的结构化 Session Reference；选择后当前 Agent 获得稳定 Session ID 和一份有界、只读、标记为不可信的会话快照。引用本身不会发送消息或唤醒目标 |
 | 可见的 Agent 消息来源 | relay 仍保留真实的插件来源；Harness 0.2.x 把它渲染成引发新 turn 的「收到执行请求」行，插件在该行展开后补出可点击的 `来自会话 · <名称>:` 发送方行，并隐藏模型寻址用的协议首行，文案跟随 Harness 语言设置 |
@@ -39,8 +39,8 @@
 
 | mode | 含义 |
 |---|---|
-| （默认，不传） | `followup`：给目标创建独立的新 turn；离线时自动 `resume` 后投递 |
-| `followup` | 与默认相同；在线直接排队，离线自动恢复后排队 |
+| （省略 `mode`） | 目标正在运行时用 `steer`，空闲或离线时用 `followup` |
+| `followup` | 排入独立的新 turn。离线时先自动恢复目标 |
 | `steer` | 立即介入对方当前工作（仅 `running` 会话） |
 | `inject` | 不打断当前目标，静默补充下一步上下文（仅 `running` 会话） |
 
@@ -94,8 +94,8 @@ Agent 会用 bash 执行这条命令，装完自动挂载、所有会话立即�
 
 `send_agent_message` 的投递路径：
 
-- **在线普通消息**：通过 `agents` 注册表找到目标 Agent，调用 `followup()` 进入独立的 `next-turn`；
-- **运行中高级语义**：用户无需说出模式名；Agent 根据整句话判断，明确要求立即介入时使用 `steer()`，明确要求不打断当前任务、只补充上下文时使用 `inject()`；目标必须确实为 `running`，判断不清时仍使用默认 `followup()`；
+- **默认在线投递**。Host 通过 `agents` 注册表查询目标。目标正在运行时调用 `steer()`，在最近可处理的步骤边界介入。目标空闲时调用 `followup()`，排入独立的新 turn。
+- **显式选择模式**。要求排入独立的新 turn 时指定 `followup`。只补充下一步上下文时指定 `inject`。显式指定 `steer` 或 `inject` 时，目标必须正在运行。
 - **离线普通消息**：先由 `sessionQuery.observeSession()` 读取同一份逻辑会话快照并校验目标，再通过公开 `agents.resume()` 恢复、调用 `followup()`；插件持有并复用恢复得到的 handle，目标回到 idle 后仍保持加载，只在插件卸载时释放。恢复失败直接返回失败，不伪造核心 Inbox 事件作为留言。
 
 会话枚举、批量标题和离线日志读取分别使用 Harness 的 `sessionQuery.listSessions()`、`readTitleSnapshots()` 与 `observeSession()`。`SessionId` 是唯一地址；`parentSession` 只记录分叉血缘，只有 `origin: subagent` 才会被识别为真实子代理。插件不直接扫描 `sessionPersistence` 重建另一份会话目录。选择 `observeSession()` 是因为它同时给出会话头、精确继承边界与事件，且能读取分叉会话；旧的 `readSession()` 在当前宿主上对分叉会话会直接抛错（种子必须等于继承前缀），仅作为宿主未提供前者时的回退。

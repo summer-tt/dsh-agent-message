@@ -182,20 +182,29 @@ test('默认 followup 允许 idle 会话并进入独立下一 turn', async () =>
   assert.equal(target.inbox.nextStep.length, 0)
 })
 
-test('默认 followup 允许 running 会话并保持独立 next-turn', async () => {
+test('running 会话默认使用 steer，显式 followup 仍进入独立 next-turn', async () => {
   const sender = liveAgent('session-sender')
   const target = liveAgent('session-running')
   target.status = 'running'
   const { tools } = setup({ agents: [sender, target] })
+  const send = tools.get('send_agent_message')
 
-  const result = await tools.get('send_agent_message').execute(
-    { to: 'session-running', content: '排队任务' },
+  const defaultResult = await send.execute(
+    { to: 'session-running', content: '当前任务的新信息' },
     { agent: sender },
   )
+  assert.equal(defaultResult.mode, 'steer')
+  assert.equal(target.inbox.nextStep.length, 1)
+  assert.equal(target.inbox.nextTurn.length, 0)
+  assert.equal(target.wakeCount, 1)
 
-  assert.equal(result.mode, 'followup')
+  const followupResult = await send.execute(
+    { to: 'session-running', content: '独立任务', mode: 'followup' },
+    { agent: sender },
+  )
+  assert.equal(followupResult.mode, 'followup')
   assert.equal(target.inbox.nextTurn.length, 1)
-  assert.equal(target.inbox.nextStep.length, 0)
+  assert.equal(target.inbox.nextStep.length, 1)
 })
 
 test('同一对会话双向合计 60 秒最多投递 10 条消息', async () => {
