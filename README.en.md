@@ -41,7 +41,7 @@ Relay messages are rendered natively by Harness (a request row that triggered a 
 |---|---|
 | (`mode` omitted) | Use `steer` for running targets and `followup` for idle or offline targets |
 | `followup` | Queue an independent turn. Resume an offline target before delivery |
-| `steer` | Intervene in the target's current work immediately (`running` sessions only) |
+| `steer` | Intervene at the earliest available step boundary. Wake a loaded, idle target and start a new turn |
 | `inject` | Add next-step context without interrupting the current goal (`running` sessions only) |
 
 **Archived sessions and actual subagents are always rejected**; ordinary forks remain independent and sendable. Sending to yourself is also rejected.
@@ -94,7 +94,7 @@ Each Agent has an inbox `Inbox` containing two FIFO queues:
 Delivery paths of `send_agent_message`:
 
 - **Default online delivery.** The Host looks up the target through the `agents` registry. It calls `steer()` for a running target to intervene at the earliest available step boundary. It calls `followup()` for an idle target to queue an independent turn.
-- **Explicit mode.** Use `followup` to queue an independent turn or `inject` to add context for the next step without interrupting the current task. Explicit `steer` and `inject` require a running target.
+- **Explicit mode.** Use `followup` to queue an independent turn or `inject` to add context for the next step without interrupting the current task. Explicit `steer` accepts loaded targets. `inject` requires a running target. Offline targets only support `followup`.
 - **Ordinary offline message**: first read and validate one logical-session snapshot through `sessionQuery.observeSession()`, then restore it through the public `agents.resume()` API and call `followup()`. The plugin retains and reuses the returned handle, keeps the target loaded after it becomes idle, and releases the handle only when the plugin unloads. Resume failures are returned directly; the plugin does not forge core Inbox events as a fallback note.
 
 Session enumeration, batched titles, and offline log reads use Harness's `sessionQuery.listSessions()`, `readTitleSnapshots()`, and `observeSession()` respectively. `SessionId` is the only address; `parentSession` records fork lineage only, and only `origin: subagent` identifies an actual subagent. The plugin does not scan `sessionPersistence` directly to rebuild a parallel session directory. `observeSession()` is used because it returns the session header, the exact inheritance boundary, and events together, and it can read forked sessions; the older `readSession()` throws on forked sessions in the current host (the seed must equal the inherited prefix), so it remains only as a fallback when the former is unavailable.

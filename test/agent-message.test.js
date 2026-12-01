@@ -270,19 +270,33 @@ test('running 会话接受 inject 和 steer 进入 next-step', async () => {
   assert.equal(steerTarget.wakeCount, 1)
 })
 
-test('idle 会话拒绝 inject 和 steer 且不改变 Inbox', async () => {
+test('显式 steer 将消息放入 idle 会话的 next-step 并唤醒目标', async () => {
+  const sender = liveAgent('session-sender')
+  const target = liveAgent('session-idle')
+  const { tools } = setup({ agents: [sender, target] })
+  const result = await tools.get('send_agent_message').execute(
+    { to: 'session-idle', content: '请立即处理', mode: 'steer' }, { agent: sender },
+  )
+
+  assert.equal(result.mode, 'steer')
+  assert.equal(result.state, 'accepted')
+  assert.equal(target.inbox.nextStep[0]?.id, result.messageId)
+  assert.equal(target.inbox.nextTurn.length, 0)
+  assert.equal(target.wakeCount, 1)
+})
+
+test('idle 会话拒绝 inject 且不改变 Inbox', async () => {
   const sender = liveAgent('session-sender')
   const target = liveAgent('session-idle')
   const { tools } = setup({ agents: [sender, target] })
   const send = tools.get('send_agent_message')
 
-  for (const mode of ['inject', 'steer']) {
-    await assert.rejects(
-      send.execute({ to: 'session-idle', content: '不应投递', mode }, { agent: sender }),
-      new RegExp(mode + ' 仅用于 running 会话'),
-    )
-  }
+  await assert.rejects(
+    send.execute({ to: 'session-idle', content: '不应投递', mode: 'inject' }, { agent: sender }),
+    /inject 仅用于 running 会话/,
+  )
   assert.equal(target.inbox.nextStep.length, 0)
+  assert.equal(target.wakeCount, 0)
 })
 
 test('离线会话拒绝 inject 和 steer 且不会被恢复', async () => {
@@ -299,11 +313,11 @@ test('离线会话拒绝 inject 和 steer 且不会被恢复', async () => {
 
   await assert.rejects(
     send.execute({ to: 'session-target', content: '安静背景', mode: 'inject' }, { agent: sender }),
-    /inject 仅用于 running 会话/,
+    /目标离线.*只支持 followup.*无法使用 inject/,
   )
   await assert.rejects(
     send.execute({ to: 'session-target', content: '立即纠正', mode: 'steer' }, { agent: sender }),
-    /steer 仅用于 running 会话/,
+    /目标离线.*只支持 followup.*无法使用 steer/,
   )
   assert.equal(resumes, 0)
 })

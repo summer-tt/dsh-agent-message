@@ -210,14 +210,14 @@ Relay 使用 Harness 原生 `UserMessage`：
 | 模式 | 用户语义 | 目标状态 | Harness 行为 |
 |---|---|---|---|
 | `followup` | 排队的新任务 | running / idle / offline | running 时等待当前任务结束后形成独立 turn；idle 时立即开始；offline 时先 `resume` 再投递 |
-| `steer` | 立即介入并纠正当前任务 | **仅 running** | 插入 next-step 并唤醒，在最近步骤边界被领取 |
+| `steer` | 尽快处理消息 | running / idle | 进入 `next-step`。运行中在最近可处理的步骤边界领取，空闲时唤醒目标并在新 turn 的第一步领取 |
 | `inject` | 不改变当前目标，只补充背景 | **仅 running** | 插入 next-step，不额外 wake，在下一步骤读取 |
 
 规则：
 
 1. 省略 `mode` 时，由 Host 在投递时读取目标运行状态。运行中的目标用 `steer`，空闲或离线的目标用 `followup`。
 2. Agent 根据用户意图指定模式。例如要求排入独立 turn 时指定 `followup`，只补充上下文时指定 `inject`。
-3. Host 校验目标是否支持显式指定的模式。向空闲或离线会话显式指定 `steer` 或 `inject` 时，Host 返回错误。Client 展示的状态只作参考。
+3. Host 校验目标是否支持显式指定的模式。已加载的空闲会话支持 `steer` 和 `followup`，离线会话只支持 `followup`。Client 展示的状态只作参考。
 4. `steer` 在 Harness 可处理的最近步骤边界介入。`inject` 将上下文排入下一步骤，且不会唤醒目标。
 
 ## 8. Cold Session 与生命周期
@@ -327,7 +327,7 @@ Host 端插件配置使用 Cordis `Config` 的 `.volatile()` 字段。Harness se
 4. `@B` 只触发 Harness 原生的有界只读快照，不发送、不唤醒 B；
 5. 用户未明确要求发送，且不存在已授权编排职责时，不调用消息工具；
 6. 省略模式时，运行中的目标用 `steer`，空闲或离线的目标用 `followup`。显式 `followup` 将消息排入独立的 FIFO turn。
-7. `steer` 和 `inject` 只接受运行中的目标。使用 `inject` 时必须显式指定。
+7. 显式 `steer` 支持已加载的空闲会话并唤醒目标。`inject` 只接受运行中的目标，且必须显式指定。
 8. 每条 relay 只有一个 Harness 原生 MessageId；
 9. Agent 消息明确标记真实 sender Session，不能冒充真人授权；
 10. A 只报告可证明的投递状态，不代替 B 回答；

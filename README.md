@@ -41,7 +41,7 @@
 |---|---|
 | （省略 `mode`） | 目标正在运行时用 `steer`，空闲或离线时用 `followup` |
 | `followup` | 排入独立的新 turn。离线时先自动恢复目标 |
-| `steer` | 立即介入对方当前工作（仅 `running` 会话） |
+| `steer` | 在最近可处理的步骤边界介入。目标已加载且空闲时，唤醒目标并开启新 turn |
 | `inject` | 不打断当前目标，静默补充下一步上下文（仅 `running` 会话） |
 
 **归档会话和真实子代理一律拒绝发送**；普通 fork 仍是独立会话，可以发送。发给自己也会被拒绝。
@@ -95,7 +95,7 @@ Agent 会用 bash 执行这条命令，装完自动挂载、所有会话立即�
 `send_agent_message` 的投递路径：
 
 - **默认在线投递**。Host 通过 `agents` 注册表查询目标。目标正在运行时调用 `steer()`，在最近可处理的步骤边界介入。目标空闲时调用 `followup()`，排入独立的新 turn。
-- **显式选择模式**。要求排入独立的新 turn 时指定 `followup`。只补充下一步上下文时指定 `inject`。显式指定 `steer` 或 `inject` 时，目标必须正在运行。
+- **显式选择模式**。要求排入独立的新 turn 时指定 `followup`。只补充下一步上下文时指定 `inject`。已加载的目标可以使用 `steer`，只有运行中的目标可以使用 `inject`。离线目标只支持 `followup`。
 - **离线普通消息**：先由 `sessionQuery.observeSession()` 读取同一份逻辑会话快照并校验目标，再通过公开 `agents.resume()` 恢复、调用 `followup()`；插件持有并复用恢复得到的 handle，目标回到 idle 后仍保持加载，只在插件卸载时释放。恢复失败直接返回失败，不伪造核心 Inbox 事件作为留言。
 
 会话枚举、批量标题和离线日志读取分别使用 Harness 的 `sessionQuery.listSessions()`、`readTitleSnapshots()` 与 `observeSession()`。`SessionId` 是唯一地址；`parentSession` 只记录分叉血缘，只有 `origin: subagent` 才会被识别为真实子代理。插件不直接扫描 `sessionPersistence` 重建另一份会话目录。选择 `observeSession()` 是因为它同时给出会话头、精确继承边界与事件，且能读取分叉会话；旧的 `readSession()` 在当前宿主上对分叉会话会直接抛错（种子必须等于继承前缀），仅作为宿主未提供前者时的回退。
