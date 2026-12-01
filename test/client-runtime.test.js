@@ -118,7 +118,8 @@ async function harness(slug, options = {}) {
     sessions: {
       refreshProjections: options.refreshProjections,
       list: {
-        getSnapshot: () => ({ ids: [], byId: options.sessions ?? {}, projectionsBySession: options.projections ?? {}, phase: options.phase }),
+        getSnapshot: () => ({ ids: options.ids ?? Object.keys(options.sessions ?? {}),
+          byId: options.sessions ?? {}, projectionsBySession: options.projections ?? {}, phase: options.phase ?? 'ready' }),
         subscribe: (callback) => { sessionSubscribers.push(callback); return () => {} },
       },
     },
@@ -143,7 +144,7 @@ async function harness(slug, options = {}) {
     callback({ slots: ctx.slots, configForms })
   }
   if (options.lackingWorkspace !== true) {
-    ctx.uiWorkspace = { openSession: (sessionId) => { opened.push(sessionId) } }
+    ctx.uiWorkspace = { openSession: (sessionId) => { opened.push(sessionId); options.openSession?.(sessionId) } }
   }
 
   async function restore() {
@@ -189,7 +190,7 @@ test('方案 C relay slots 匹配 typed source，折叠显示当前会话标题�
       assert.equal(selector({ message: { ...data, source: { kind: 'user' } } }), null)
       const matched = selector({ message: data })
       assert.equal(matched, data.source)
-      const card = h.components[index]({ message: data, matched, waking })
+      const card = h.components[index]({ sessionId: 'session-recipient', message: data, matched, waking })
       const collapsed = renderTree(card)
       assert.match(textOf(collapsed), /当前会话名 发来消息/)
       assert.doesNotMatch(textOf(collapsed), /旧标题|正文|触发/)
@@ -203,6 +204,57 @@ test('方案 C relay slots 匹配 typed source，折叠显示当前会话标题�
       assert.equal(body.props['aria-label'], '收件正文')
       assert.equal(textOf(expanded).includes('这条消息开启了本轮对话'), waking)
       assert.doesNotMatch(textOf(expanded), /dsh-agent-message|wrong/)
+    }
+  } finally {
+    await h.restore()
+  }
+})
+
+test('typed 收件按消息所属 Zen Host 跳转，拒绝其他 Host、同名会话和残留目录行', async () => {
+  const sender = 'zen-conversation-54c025b5-fa0c-43c1-8a66-5ed4d0bfe181'
+  const recipient = 'zr~b9e78f8e~session-4780b60f-a06a-4cfd-a006-3ae9e8cb1f2e'
+  const target = `zr~b9e78f8e~${sender}`
+  const remoteTwin = `zr~ffffffff~${sender}`
+  const ids = [sender, remoteTwin, 'session-same-title']
+  const options = { currentChat: true, phase: 'pending', ids, sessions: {
+    [sender]: { title: '本机同 ID' }, [remoteTwin]: { title: '另一 Host 同 ID' },
+    'session-same-title': { title: '投递时标题' },
+  } }
+  const h = await harness('typed-remote-sender', options)
+  try {
+    h.client.apply(h.ctx)
+    const message = { content: [{ type: 'text', text: '正文' }], time: 1000 }
+    for (const name of ['conversation.chat.turn-trigger.relay', 'conversation.chat.context.relay']) {
+      const index = h.registered.findIndex(entry => entry.name === name)
+      const render = (senderSessionId = sender, sessionId = recipient) => {
+        const data = { ...message, source: { kind: 'dsh-agent-message', form: 'relay', senderSessionId, senderTitle: '投递时标题' } }
+        const matched = h.registered[index].select({ message: data })
+        return renderTree(h.components[index]({ message: data, matched, sessionId }))
+      }
+      const links = tree => findNodes(tree, node => node.props.role === 'link')
+      options.phase = 'pending'
+      const pending = render()
+      assert.match(textOf(pending), /投递时标题.*正在加载会话目录/)
+      assert.equal(links(pending).length, 0)
+      options.phase = 'ready'
+      const unlisted = render()
+      assert.match(textOf(unlisted), /投递时标题.*无法打开此会话/)
+      assert.doesNotMatch(textOf(unlisted), /本机同 ID|另一 Host 同 ID/)
+      assert.equal(links(unlisted).length, 0)
+      options.sessions[target] = { title: '修改协调者的发送方' }
+      ids.push(target)
+      const available = render()
+      assert.match(textOf(available), /修改协调者的发送方/)
+      links(available)[0].props.onClick()
+      assert.equal(h.opened.at(-1), target)
+      const openedCount = h.opened.length
+      ids.pop()
+      links(available)[0].props.onClick()
+      assert.equal(h.opened.length, openedCount)
+      assert.equal(links(render()).length, 0)
+      assert.equal(links(render(remoteTwin)).length, 0)
+      assert.equal(links(render(sender, null)).length, 0)
+      delete options.sessions[target]
     }
   } finally {
     await h.restore()
@@ -271,12 +323,15 @@ test('发件按当前 Zen Host 解析目标，旧记录随正确会话目录更�
     const initial = render()
     assert.match(textOf(initial), new RegExp(raw))
     assert.doesNotMatch(textOf(initial), /本机同 ID|另一 Host 同 ID/)
+    assert.match(textOf(initial), /正在加载会话目录/)
+    assert.equal(findNodes(initial, node => node.props.role === 'link').length, 0)
     assert.deepEqual(calls, [])
     options.phase = 'ready'
     sessions[target] = { displayTitle: 'workspace' }
-    assert.match(textOf(render()), /workspace/)
+    const available = render()
+    assert.match(textOf(available), /workspace/)
     assert.deepEqual(calls, [target])
-    findNodes(initial, node => node.props.role === 'link')[0].props.onClick()
+    findNodes(available, node => node.props.role === 'link')[0].props.onClick()
     assert.deepEqual(h.opened, [target])
     projections[target] = { values: { title: 'dsh-worker' } }
     assert.match(textOf(render()), /dsh-worker/)
@@ -306,11 +361,9 @@ function dispatch(listeners, type, event) {
   entry.handler(event)
 }
 
-function senderEvent(sessionId) {
-  const link = new FakeElement('span')
-  link.dataset.agentMsgSessionId = sessionId
+function senderEvent(link) {
   const target = new FakeElement('span')
-  target.closest = (selector) => (selector === '.agent-msg-session-link' ? link : null)
+  target.closest = (selector) => (link.matches(selector) ? link : null)
   const event = {
     target,
     defaultPrevented: false,
@@ -393,36 +446,60 @@ test('0.2.2 插件详情页渲染 Host Config 开关并写入 settings 文档', 
   }
 })
 
-test('点击或键盘激活发送方链接走 uiWorkspace.openSession', async () => {
-  const h = await harness('navigate')
+test('点击或键盘激活旧版发送方链接只打开所属 Zen Host 的精确 ID', async () => {
+  const id = 'zen-conversation-sender'
+  const targetId = `zr~b9e78f8e~${id}`
+  const options = { phase: 'pending', sessions: {
+    [targetId]: { title: '实际发送方' }, [id]: { title: '本机同 ID' }, 'session-unrelated': { title: '实际发送方' },
+  } }
+  const h = await harness('navigate', options)
   try {
     h.client.apply(h.ctx)
 
-    const click = senderEvent('session-click')
+    const relay = mountLegacyRelay(h, `zr~b9e78f8e~session-recipient`, id)
+    const link = relay.querySelector('[data-context-relay-sender]')
+    assert.equal(link.getAttribute('role'), null)
+    assert.match(link.textContent, /正在加载会话目录/)
+    options.phase = 'ready'
+    h.sessionSubscribers[0]()
+    assert.equal(link.getAttribute('role'), 'link')
+    assert.match(link.textContent, /实际发送方/)
+    assert.doesNotMatch(link.textContent, /本机同 ID/)
+
+    const click = senderEvent(link)
     dispatch(h.listeners, 'click', click)
-    assert.deepEqual(h.opened, ['session-click'])
+    assert.deepEqual(h.opened, [targetId])
     assert.equal(click.defaultPrevented, true)
     assert.equal(click.propagationStopped, true)
 
-    const keydown = senderEvent('session-enter')
+    const keydown = senderEvent(link)
     keydown.key = 'Enter'
     dispatch(h.listeners, 'keydown', keydown)
-    assert.deepEqual(h.opened, ['session-click', 'session-enter'])
+    assert.deepEqual(h.opened, [targetId, targetId])
+
+    options.ids = [id, 'session-unrelated']
+    dispatch(h.listeners, 'click', senderEvent(link))
+    assert.deepEqual(h.opened, [targetId, targetId])
+    assert.equal(link.getAttribute('role'), null)
+    assert.match(link.textContent, /无法打开此会话/)
   } finally {
     await h.restore()
   }
 })
 
 test('uiWorkspace 缺失时发送方跳转静默降级', async () => {
-  const h = await harness('degrade', { lackingWorkspace: true })
+  const h = await harness('degrade', { lackingWorkspace: true, sessions: { 'session-sender': {} } })
   try {
     h.client.apply(h.ctx)
 
-    const event = senderEvent('session-missing')
+    const relay = mountLegacyRelay(h, 'session-recipient', 'session-sender')
+    const link = relay.querySelector('[data-context-relay-sender]')
+    const event = senderEvent(link)
     dispatch(h.listeners, 'click', event)
 
     assert.deepEqual(h.opened, [])
-    assert.equal(event.defaultPrevented, true)
+    assert.equal(link.getAttribute('role'), null)
+    assert.equal(event.defaultPrevented, false)
   } finally {
     await h.restore()
   }
@@ -439,7 +516,7 @@ class FakeNode extends FakeElement {
 
   matches(selector) { return this.selectorMatches.includes(selector) || matchesSelector(this, selector) }
 
-  closest(selector) { return matchesSelector(this, selector) ? this : (this.closestMap[selector] ?? null) }
+  closest(selector) { return this.matches(selector) ? this : (this.closestMap[selector] ?? this.parentElement?.closest(selector) ?? null) }
 
   appendChild(child) { child.parentElement = this; this.children.push(child); return child }
 
@@ -478,8 +555,22 @@ function matchesSelector(node, selector) {
   return false
 }
 
+function mountLegacyRelay(h, conversationId, senderId) {
+  const conversation = new FakeNode()
+  if (conversationId) conversation.setAttribute('data-conversation-session', conversationId)
+  const relay = new FakeNode()
+  relay.setAttribute('data-context-form', 'relay')
+  const text = new FakeNode('pre')
+  text.setAttribute('data-context-text', '')
+  text.textContent = `<dsh-agent-message>${JSON.stringify({ senderSessionId: senderId })}</dsh-agent-message>\n\n正文`
+  relay.appendChild(text)
+  conversation.appendChild(relay)
+  h.observers[0].callback([{ addedNodes: [conversation], removedNodes: [] }])
+  return relay
+}
+
 test('注入 relay 使用独立的滚动正文，其他注入来源保持原样', async () => {
-  const h = await harness('injected-card')
+  const h = await harness('injected-card', { sessions: { 'session-sender': {} } })
   try {
     h.client.apply(h.ctx)
     const payload = '第一行 **Markdown 保持原文**\n' + '/very-long-path'.repeat(60) + '\n' + '长中文正文\n'.repeat(100)
@@ -489,6 +580,7 @@ test('注入 relay 使用独立的滚动正文，其他注入来源保持原样'
     const body = new FakeNode()
     body.setAttribute('data-context-injection-body', '')
     body.setAttribute('data-context-form', 'relay')
+    body.setAttribute('data-conversation-session', 'session-recipient')
     body.appendChild(text)
     const other = new FakeNode()
     other.setAttribute('data-context-injection-body', '')
@@ -518,7 +610,7 @@ test('注入 relay 使用独立的滚动正文，其他注入来源保持原样'
 })
 
 test('0.2.x turn-trigger 里的 relay 被剥离协议头并补出发送方链接', async () => {
-  const h = await harness('trigger')
+  const h = await harness('trigger', { sessions: { 'session-sender': {} } })
   try {
     h.client.apply(h.ctx)
 
@@ -530,9 +622,9 @@ test('0.2.x turn-trigger 里的 relay 被剥离协议头并补出发送方链接
     const bodyNode = new FakeNode('div')
     bodyNode.appendChild(content)
     const row = new FakeNode('section')
-    row.setAttribute('data-turn-trigger', 'true')
+    row.setAttribute('data-turn-trigger', '')
+    row.setAttribute('data-conversation-session', 'session-recipient')
     row.appendChild(bodyNode)
-    bodyNode.closestMap['[data-turn-trigger="true"]'] = row
 
     assert.equal(h.observers.length, 1)
     h.observers[0].callback([{ addedNodes: [bodyNode], removedNodes: [] }])

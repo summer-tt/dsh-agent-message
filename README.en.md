@@ -33,6 +33,8 @@ Typical scenarios: an orchestrator Agent dispatching work to a developer Agent, 
 
 A speech bubble and blue stripe identify incoming messages. The sender name uses the current session title when available, then the title saved at delivery. Outgoing rows use a paper plane and show sending, inbox acceptance, or failure. The target resolves on the host that owns the current conversation. Its current directory title takes precedence over the title saved at delivery. If a message started a turn, the expanded incoming row explains that.
 
+Click the card's empty space or the chevron to expand or collapse it. Select a session name to open that session on the current host. Remote navigation uses the host's sharing permissions.
+
 Standalone message rows require a Harness build with the relay rendering slots and standalone tool-row support. On older Harness builds, expand the incoming row to see the sender.
 
 ### Delivery modes (the `mode` parameter of `send_agent_message`)

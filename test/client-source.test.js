@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { compileFunction } from 'node:vm'
 
 const source = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 
@@ -53,13 +54,60 @@ test('relay 来源支持鼠标及键盘打开完整 Session ID', () => {
 })
 
 test('会话导航服务缺失时静默降级，不抛错', () => {
-  const openSender = source.slice(source.indexOf('function openSender'), source.indexOf('function onKeyDown'))
-  assert.match(openSender, /ctx\.uiWorkspace === undefined \|\| typeof ctx\.uiWorkspace\.openSession !== "function"\) return;/)
+  assert.match(source, /typeof ctx\.uiWorkspace\?\.openSession !== "function"/)
+})
+
+test('卡片点击与箭头共用 disclosure，箭头保留原生 button 语义', () => {
+  const card = source.slice(source.indexOf('function MessageCard'), source.indexOf('function messageBody'))
+  assert.match(card, /h\("section",[^}]+onClick: \(event\) => \{ if \(isMessageCardSurfaceClick\(event\)\) disclosure\.toggle\(\)/)
+  assert.match(card, /h\("button", \{ type: "button", className: "agent-msg-card-toggle", onClick: disclosure\.toggle,\s+"aria-expanded": disclosure\.expanded, "aria-controls": bodyId/)
+  assert.match(card, /h\("div", \{ id: bodyId, className: "agent-msg-card-body", hidden: !disclosure\.expanded/)
+})
+
+test('卡片允许普通主键点击留白，保留控件及正文的原生交互', () => {
+  const helper = source.slice(source.indexOf('const messageCardNativeClickSelector'), source.indexOf('function MessageCard'))
+  class Target {
+    constructor(selector = '', parent = null) {
+      this.selector = selector
+      this.parent = parent
+    }
+
+    closest(selectorList) {
+      if (selectorList.split(', ').includes(this.selector)) return this
+      return this.parent?.closest(selectorList) ?? null
+    }
+
+    contains(target) {
+      return this === target || (target.parent !== null && this.contains(target.parent))
+    }
+  }
+  const eligible = compileFunction(`${helper}\nreturn isMessageCardSurfaceClick`, ['Element'])(Target)
+  const outer = new Target('[tabindex]')
+  const card = new Target('', outer)
+  card.ownerDocument = { getSelection: () => null }
+  const event = { currentTarget: card, target: new Target('', card), button: 0, detail: 1 }
+  assert.equal(eligible(event), true)
+  assert.equal(eligible({ ...event, target: card }), true)
+  for (const selector of ['button', 'a[href]', '[role="link"]', '.agent-msg-card-text', '.agent-msg-card-note', '.agent-msg-card-error', '.agent-msg-card-receipt code', '.agent-msg-card-receipt [role=status]']) {
+    const control = new Target(selector, card)
+    const nestedTarget = new Target('', control)
+    assert.equal(eligible({ ...event, target: nestedTarget }), false, selector)
+  }
+  for (const override of [{ button: 2 }, { detail: 0 }, { defaultPrevented: true }, { ctrlKey: true },
+    { metaKey: true }, { shiftKey: true }, { altKey: true }, { target: outer }]) {
+    assert.equal(eligible({ ...event, ...override }), false, Object.keys(override)[0])
+  }
+
+  const selection = { isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ intersectsNode: target => target === card }) }
+  card.ownerDocument.getSelection = () => selection
+  assert.equal(eligible(event), false, 'selection intersects the card')
+  selection.getRangeAt = () => ({ intersectsNode: () => false })
+  assert.equal(eligible(event), true, 'selection is outside the card')
 })
 
 test('0.2.x turn-trigger 渲染路径也剥离协议头并补出发送方', () => {
   assert.match(source, /function stripRelayHeader/)
-  assert.match(source, /data-turn-trigger="true"/)
+  assert.match(source, /\[data-turn-trigger\]/)
   assert.match(source, /function ensureRelaySender/)
   assert.match(source, /insertBefore\(line, text\)/)
 })
@@ -72,6 +120,6 @@ test('Client 文案跟随界面语言且卸载后可恢复原生发送方标签'
 
 test('移除 DOM 子树时只查询其中的插件节点，不遍历全部已跟踪元素', () => {
   const cleanup = source.slice(source.indexOf('function cleanupRoots'), source.indexOf('function restoreSender'))
-  assert.match(cleanup, /querySelectorAll\("\.agent-msg-session-link"\)/)
+  assert.match(cleanup, /querySelectorAll\(senderSelector\)/)
   assert.doesNotMatch(cleanup, /sessionLinks\.forEach/)
 })
