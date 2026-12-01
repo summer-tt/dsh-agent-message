@@ -104,6 +104,8 @@ async function harness(slug, options = {}) {
     createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
     useState: (value) => [value, () => {}],
     useCallback: (callback) => callback,
+    useId: () => ':fixture:',
+    Fragment: Symbol('Fragment'),
     useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
   }
   const client = loaded.factory((id) => {
@@ -114,7 +116,7 @@ async function harness(slug, options = {}) {
   const ctx = {
     sessions: {
       list: {
-        getSnapshot: () => ({ ids: [], byId: {} }),
+        getSnapshot: () => ({ ids: [], byId: options.sessions ?? {} }),
         subscribe: (callback) => { sessionSubscribers.push(callback); return () => {} },
       },
     },
@@ -123,7 +125,9 @@ async function harness(slug, options = {}) {
       subscribe: (callback) => { localeSubscribers.push(callback); return () => {} },
     },
     slots: {
-      inject(_name, register) { register() },
+      inject(name, register) {
+        if (options.currentChat === true || name === 'plugins.bundle.config') register()
+      },
       register(descriptor, component) { registered.push(descriptor); components.push(component); return () => {} },
     },
     configForms,
@@ -150,6 +154,93 @@ async function harness(slug, options = {}) {
 
   return { client, ctx, document, body, listeners, registered, components, opened, observers, sessionSubscribers, localeSubscribers, configWrites, configNamespaces, configForm, restore }
 }
+
+function renderTree(node) {
+  if (Array.isArray(node)) return node.flatMap(renderTree)
+  if (node == null || typeof node === 'boolean') return []
+  if (typeof node !== 'object') return [node]
+  if (typeof node.type === 'function') return renderTree(node.type(node.props))
+  return [{ ...node, children: renderTree(node.props.children) }]
+}
+
+function findNodes(tree, predicate) {
+  return tree.flatMap(node => typeof node !== 'object' ? [] : [
+    ...(predicate(node) ? [node] : []), ...findNodes(node.children, predicate),
+  ])
+}
+
+function textOf(tree) {
+  return tree.map(node => typeof node === 'object' ? textOf(node.children) : node).join('')
+}
+
+test('方案 C relay slots 匹配 typed source，折叠显示当前会话标题并独立支持跳转', async () => {
+  const sessions = { 'session-sender': { displayTitle: '当前会话名' } }
+  const h = await harness('relay-slot', { currentChat: true, sessions })
+  try {
+    h.client.apply(h.ctx)
+    for (const [name, waking] of [['conversation.chat.turn-trigger.relay', true], ['conversation.chat.context.relay', false]]) {
+      const index = h.registered.findIndex(entry => entry.name === name)
+      assert.notEqual(index, -1)
+      const selector = h.registered[index].select
+      const data = { content: [{ type: 'text', text: '<dsh-agent-message>{"senderSessionId":"wrong"}</dsh-agent-message>\n\n正文' }],
+        time: 1000, source: { kind: 'dsh-agent-message', form: 'relay', senderSessionId: 'session-sender', senderTitle: '旧标题' } }
+      assert.equal(selector({ message: { ...data, source: { kind: 'user' } } }), null)
+      const matched = selector({ message: data })
+      assert.equal(matched, data.source)
+      const card = h.components[index]({ message: data, matched, waking })
+      const collapsed = renderTree(card)
+      assert.match(textOf(collapsed), /当前会话名 发来消息/)
+      assert.doesNotMatch(textOf(collapsed), /旧标题|正文|触发/)
+      const [link] = findNodes(collapsed, node => node.props.role === 'link')
+      link.props.onClick()
+      assert.equal(h.opened.at(-1), 'session-sender')
+      const expanded = renderTree({ ...card, props: { ...card.props, disclosure: { expanded: true } } })
+      assert.match(textOf(expanded), /正文/)
+      assert.equal(textOf(expanded).includes('这条消息开启了本轮对话'), waking)
+      assert.doesNotMatch(textOf(expanded), /dsh-agent-message|wrong/)
+    }
+  } finally {
+    await h.restore()
+  }
+})
+
+test('方案 C 发送工具区分发送中、收件箱接纳和失败，详情保留正文、原因和回执', async () => {
+  const h = await harness('tool-slot', { currentChat: true })
+  try {
+    h.client.apply(h.ctx)
+    const index = h.registered.findIndex(entry => entry.name === 'tool.call.toolview' && entry.key === 'send_agent_message')
+    assert.notEqual(index, -1)
+    const component = h.components[index]
+    const useDisclosure = () => ({ expanded: true })
+    const block = { args: { complete: () => true, text: key => ({ to: 'session-target', content: '原始正文' })[key] }, time: 1000 }
+    const pending = textOf(renderTree(component({ phase: 'preparing', block, useDisclosure })))
+    assert.match(pending, /发送中/)
+    assert.doesNotMatch(pending, /已接收|原始正文/)
+    const accepted = renderTree(component({ phase: 'result', block: { ...block,
+      meta: { messageId: 'message-123', mode: 'steer', targetRuntimeStatus: 'idle', showTechnicalDetails: false },
+    }, useDisclosure }))
+    assert.match(textOf(accepted), /收件箱已接收.*原始正文.*message-123/)
+    assert.doesNotMatch(textOf(accepted), /投递模式/)
+    const [copy] = findNodes(accepted, node => node.type === 'button' && textOf(node.children) === '复制 ID')
+    const clipboard = Object.getOwnPropertyDescriptor(globalThis.navigator, 'clipboard')
+    const copied = []
+    Object.defineProperty(globalThis.navigator, 'clipboard', { configurable: true, value: { writeText: async value => copied.push(value) } })
+    try {
+      await copy.props.onClick()
+      assert.deepEqual(copied, ['message-123'])
+    } finally {
+      if (clipboard) Object.defineProperty(globalThis.navigator, 'clipboard', clipboard)
+      else delete globalThis.navigator.clipboard
+    }
+    const failed = textOf(renderTree(component({ phase: 'result', block: { ...block, isError: true,
+      content: [{ type: 'text', text: '目标会话已归档。' }], meta: { messageId: 'message-123' },
+    }, useDisclosure })))
+    assert.match(failed, /发送消息失败.*目标会话已归档/)
+    assert.doesNotMatch(failed, /已接收|message-123/)
+  } finally {
+    await h.restore()
+  }
+})
 
 function dispatch(listeners, type, event) {
   const entry = listeners.filter((item) => item.type === type).pop()

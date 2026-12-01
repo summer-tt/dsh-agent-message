@@ -26,14 +26,14 @@ Typical scenarios: an orchestrator Agent dispatching work to a developer Agent, 
 | `send_agent_message` | Send a message to a session id; defaults to `steer` for running targets and `followup` for idle or offline targets. Callers can also specify a mode |
 | `check_delivery` | Query receipts for messages sent by this session (pending/claimed/discarded/unknown). A successful send first returns accepted. A failure before acceptance is a tool error. Explicit message ids remain queryable after restart |
 | Native Harness `@` session reference | Reuse Harness's structured Session Reference directly. The current Agent receives the stable Session ID plus a bounded, read-only snapshot marked as untrusted. Referencing alone does not send a message or wake the target |
-| Visible Agent message provenance | Relay keeps its true plugin provenance. Harness 0.2.x renders it as a request row that triggered a new turn; once expanded, the plugin adds a clickable `From Session · <name>:` sender line and hides the model-addressing protocol header, with labels following the Harness language setting |
+| Message history in chat | On compatible Harness builds, incoming rows identify the sender while collapsed and outgoing `send_agent_message` rows stay visible in the timeline when tool groups are collapsed. Select a session name to open it or expand a row to read the message, copy its receipt ID, or see the failure reason |
 | Delivery card settings | The Host declares a `Config` field with `.volatile()`; since 0.2.2 the plugin registers a configuration section on its bundle page through the `plugins.bundle.config` slot (between the details and the components list), writing to the Harness settings document. Toggle delivery mode and target runtime details; `messageId` is always shown |
 
-### Sender navigation example
+### Read message history in chat
 
-![Clickable sender header example](./docs/assets/message-header-navigation.jpg)
+A speech bubble and blue stripe identify incoming messages. The sender name uses the current session title when available, then the title saved at delivery. Outgoing rows use a paper plane and show sending, inbox acceptance, or failure. If a message started a turn, the expanded incoming row explains that.
 
-Relay messages are rendered natively by Harness (a request row that triggered a new turn on 0.2.x); once expanded, the plugin adds the `From Session · <name>:` sender line, and clicking or keyboard-activating it opens the sender session. The persisted source remains plugin `relay` provenance rather than impersonating human input. The full session id remains in typed source metadata and in a Host-generated model-visible protocol header, so the receiving Agent never has to guess the sender.
+Standalone message rows require a Harness build with the relay rendering slots and standalone tool-row support. On older Harness builds, expand the incoming row to see the sender.
 
 ### Delivery modes (the `mode` parameter of `send_agent_message`)
 
@@ -81,7 +81,7 @@ The plugin ships a `cordis.patch.yml` (pointed to by `dsh.bundle.patch` in `pack
 2. Harness gives A a bounded, read-only, untrusted snapshot of that Session, but does not message or wake B. A calls `send_agent_message` only when the current request or an orchestration responsibility already granted by the user explicitly requires cross-session communication. For example, `@B tell it to stop after opening the draft PR` sends, while `@B analyze its latest conversation result` only uses the referenced snapshot;
 3. For an explicit forwarding request, A only delivers and reports whether the message was accepted or failed. It must not execute the forwarded task itself or ask B for an extra acknowledgement. B sends a message to `senderSessionId` only when the body explicitly asks it to return business content;
 4. You can still ask the Agent to call `list_peer_agents` and send directly with a full session id;
-5. Session B receives a native `UserMessage` with a typed relay source plus a minimal Host-generated source header on the first body line, so B does not have to guess the sender. The Client displays an Agent message card with a link to the sender session. Injected messages expand under “Context injection” and use the queued message card’s compact body styling. Long messages scroll inside the card;
+5. Session B receives a native `UserMessage` with a typed relay source and a minimal Host-generated header for reply addressing. The Client displays the sender's name on the message row and the body when expanded.
 6. (Supervision) Say "check the status of my messages to `<session id>`" — it calls `check_delivery`.
 
 ## How it works

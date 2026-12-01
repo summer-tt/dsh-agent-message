@@ -129,7 +129,9 @@ test('Host Config 的 volatile 字段只收窄投递细节，始终保留 messag
   assert.match(detailed.content[0].text, /"mode":"followup"/)
 
   config.showTechnicalDetails = Config({ showTechnicalDetails: false }).showTechnicalDetails
-  const compact = send.presentResult(args, { content: send.output.render(args, result), isError: false, meta: result })
+  const compactMeta = send.output.presentationMeta(args, result)
+  assert.equal(compactMeta.showTechnicalDetails, false)
+  const compact = send.presentResult(args, { content: send.output.render(args, result), isError: false, meta: compactMeta })
   assert.match(compact.content[0].text, /已接受投递/)
   assert.match(compact.content[0].text, /messageId: /)
   assert.doesNotMatch(compact.content[0].text, /followup|targetRuntimeStatus/)
@@ -171,7 +173,7 @@ test('默认 followup 允许 idle 会话并进入独立下一 turn', async () =>
   const args = { to: 'session-target', content: '新请求' }
   assert.deepEqual(send.output.render(args, result), [{ type: 'text', text: '目标收件箱已接纳。\nmessageId: ' + result.messageId }])
   const meta = send.output.presentationMeta(args, result)
-  assert.deepEqual(meta, result)
+  assert.deepEqual(meta, { ...result, tool: 'send_agent_message', showTechnicalDetails: true })
   const replayedMeta = JSON.parse(JSON.stringify(meta))
   const presentation = send.presentResult(args, { content: send.output.render(args, result), isError: false, meta: replayedMeta })
   assert.equal(presentation.title, '消息已投递')

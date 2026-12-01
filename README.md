@@ -26,14 +26,14 @@
 | `send_agent_message` | 给指定会话 ID 发消息；默认对运行中的会话用 `steer`，对空闲或离线的会话用 `followup`。也可显式指定模式 |
 | `check_delivery` | 按需查询本会话发出的消息回执（pending/claimed/discarded/unknown）；发送成功时先返回 accepted，接纳前失败由工具错误表示；指定消息 ID 时支持重启后恢复查询 |
 | Harness 原生 `@` 会话引用 | 直接复用 Harness 的结构化 Session Reference；选择后当前 Agent 获得稳定 Session ID 和一份有界、只读、标记为不可信的会话快照。引用本身不会发送消息或唤醒目标 |
-| 可见的 Agent 消息来源 | relay 仍保留真实的插件来源；Harness 0.2.x 把它渲染成引发新 turn 的「收到执行请求」行，插件在该行展开后补出可点击的 `来自会话 · <名称>:` 发送方行，并隐藏模型寻址用的协议首行，文案跟随 Harness 语言设置 |
+| 对话中的收发记录 | 配套的 Harness 版本会在折叠的收件行显示「<会话名> 发来消息」，并将 `send_agent_message` 发件记录独立显示在时间线上。点击彩色会话名可打开对应会话，展开可查看正文、复制回执 ID 或查看失败原因 |
 | 投递卡片设置 | Host 端声明 `Config` 的 `.volatile()` 字段；0.2.2 起插件在「插件页 → dsh-agent-message 详情页」注册配置区（`plugins.bundle.config` 槽，位于详细介绍与包含的组件之间），写入 Harness settings 文档；可切换是否显示投递模式和目标运行状态，`messageId` 始终显示 |
 
-### 发送方导航示例
+### 在会话中查看收发记录
 
-![可点击的发送者消息头示例](./docs/assets/message-header-navigation.jpg)
+收件行用聊天气泡和蓝色侧条标识。会话名优先使用会话列表里的当前标题，其次使用投递时保存的标题。发件行用纸飞机区分发送中、收件箱已接收和发送失败。消息开启新一轮回复时，展开收件行可看到相应说明。
 
-当前 relay 消息由 Harness 原生渲染（0.2.x 是引发新 turn 的请求行），插件在展开后补出「来自会话 · <名称>:」发送方行；点击或键盘激活即可跳转到发送方会话。持久化来源仍是插件 `relay`，不会伪装成人类输入。完整会话 ID 同时保留在 typed source 和 Host 生成的模型可见协议头中，避免接收 Agent 猜测发送方。
+独立的收发记录需要包含新 relay 渲染入口和独立工具行支持的 Harness。旧版 Harness 仍可使用既有收件展示，展开后可看到发送方。
 
 ### 投递模式（`send_agent_message` 的 `mode` 参数）
 
@@ -82,7 +82,7 @@ Agent 会用 bash 执行这条命令，装完自动挂载、所有会话立即�
 2. Harness 会把该 Session 的有界、只读、不可信快照提供给 A，但不会向 B 发消息或唤醒 B。只有当前请求或用户已授予的编排职责明确要求跨会话传递信息时，A 才调用 `send_agent_message`。例如 `@B 告诉他最后提交 PR draft 就停止` 会发送；`@B 帮我分析他最新的对话结果` 只使用引用快照；
 3. 显式要求转告时，A 只负责投递并报告“已接受”或失败，不代为执行被转发的任务，也不要求 B 额外回复“收到”；如果正文明确要求 B 把业务内容返回 A，B 才向 `senderSessionId` 发送消息；
 4. 也可以让 Agent 调 `list_peer_agents`，再用完整会话 ID 直接发送；
-5. 会话 B 收到的是带 typed relay source 的原生 `UserMessage`；正文首行还有 Host 生成的最小来源协议，B 不需要猜测发送方；Client 将其显示为可见 Agent 消息卡片，并提供打开发送方会话的链接。插队消息在“上下文注入”下展开，正文沿用排队消息卡片的紧凑样式，长正文可在卡片内滚动；
+5. 会话 B 收到带 typed relay source 的原生 `UserMessage`，正文首行包含用于回复寻址的来源协议。Client 在消息卡片上显示发送方会话名，展开后显示正文。
 6. （监督场景）说「查一下我发给 `<会话ID>` 的消息状态」——它会调 `check_delivery`。
 
 ## 原理

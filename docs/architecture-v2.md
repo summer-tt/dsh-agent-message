@@ -290,23 +290,11 @@ Relay 本身既不要求回复，也不禁止回复。是否回传只由消息�
 
 ## 11. Client UI 兼容边界
 
-消息卡片和可点击来源是用户体验层，不是协议层。
+兼容的 Core 通过 `conversation.chat.turn-trigger.relay` 与 `conversation.chat.context.relay` 提供结构化收件数据，通过 `tool.call.toolview` 按工具名分派发件记录。Core 负责时间线顺序和分组。插件根据持久化的 `source.senderSessionId` 或工具目标 Session ID 导航，通过会话列表解析当前显示标题。正文中的模型寻址协议头仅在展示时隐藏。
 
-从 Harness `0.2.1-rc.2` 起（`0.2.2-rc.1` 复核渲染路径未变），relay 的两种落点都由原生 Client 渲染，Plugin Client 只做叠加增强：
+发件成功的呈现元数据包含 `tool: 'send_agent_message'`。当历史窗口只加载到结果时，Core 可用该标记和成功结果的结构识别发件记录。没有调用头或可识别元数据的旧记录沿用通用工具呈现。投递成功只表示目标收件箱已接纳。
 
-- **context 行**：原生按 `source.form === "relay"` + `source.senderSessionId` 渲染 `[data-context-form="relay"]`、`[data-context-relay-sender]`、`[data-context-text]`。
-- **turn-trigger 行**：`followup` 投递会开启新 turn，原生把它渲染为 `[data-turn-trigger="true"]` 的“收到执行请求”行；正文在展开后才挂载 `[data-context-text]`，原生不显示发送方。
-
-插件在这两条路径上都只做三件增强：从正文中隐藏模型寻址用的 `<dsh-agent-message>` 协议首行、把发送方 Session ID 解析为标题并补出 `来自会话 · <名称>:` 行、提供可点击/键盘可达的会话跳转（`ctx.uiWorkspace.openSession`）。这些操作：
-
-- 只改变浏览器中的显示，不修改 Session log 和模型上下文；
-- 依赖当前 Harness DOM 结构，Harness 改版后可能失效；
-- 不得参与身份、路由、回执或权限判断；
-- 必须被标记为有边界的兼容层；相关改动发布前需在真实 Harness 浏览器完成并记录烟测，源码与轻量 runtime 测试只负责提前发现可静态验证的回归。
-
-`MutationObserver` 只处理新增或移除的局部子树；Session 状态变化只刷新插件已经识别的 relay 发送方链接，不重新扫描整个 `document.body`。
-
-这里所说的“兼容层”不是功能无效，而是 Harness 当前没有给外部插件开放稳定的核心 user/message renderer 替换接口。未来出现官方 renderer seam 时再迁移；在此之前不为它额外建立 UI 框架。0.2.1 的 relay 渲染即属于这类 seam 的一次前进：插件放弃了自绘卡片，改为叠加增强。
+旧版 Core 未声明收件 slots 时，插件沿用原生 context 和 turn-trigger 行的 `MutationObserver` 兼容层，在展开后补充可跳转的发送方。观察器只处理新增或移除的局部子树，标题变化只刷新已登记的旧版链接。收发卡片和兼容层均只参与界面呈现。
 
 ## 12. 依赖与降级
 
