@@ -197,7 +197,10 @@ test('方案 C relay slots 匹配 typed source，折叠显示当前会话标题�
       link.props.onClick()
       assert.equal(h.opened.at(-1), 'session-sender')
       const expanded = renderTree({ ...card, props: { ...card.props, disclosure: { expanded: true } } })
-      assert.match(textOf(expanded), /正文/)
+      const [body] = findNodes(expanded, node => node.props.className === 'agent-msg-card-text')
+      assert.equal(textOf(body.children), '正文')
+      assert.equal(body.props.tabIndex, 0)
+      assert.equal(body.props['aria-label'], '收件正文')
       assert.equal(textOf(expanded).includes('这条消息开启了本轮对话'), waking)
       assert.doesNotMatch(textOf(expanded), /dsh-agent-message|wrong/)
     }
@@ -223,6 +226,10 @@ test('方案 C 发送工具区分发送中、收件箱接纳和失败，详情�
     }, useDisclosure }))
     assert.match(textOf(accepted), /收件箱已接收.*原始正文.*message-123/)
     assert.doesNotMatch(textOf(accepted), /投递模式/)
+    const [body] = findNodes(accepted, node => node.props.className === 'agent-msg-card-text')
+    assert.equal(textOf(body.children), '原始正文')
+    assert.equal(body.props.tabIndex, 0)
+    assert.equal(body.props['aria-label'], '发件正文')
     const [copy] = findNodes(accepted, node => node.type === 'button' && textOf(node.children) === '复制 ID')
     const clipboard = Object.getOwnPropertyDescriptor(globalThis.navigator, 'clipboard')
     const copied = []
