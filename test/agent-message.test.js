@@ -148,6 +148,47 @@ test('未传 Config 时保持默认：展示投递细节', async () => {
   assert.match(card.content[0].text, /"mode":"followup"/)
 })
 
+test('成功回执记录正确目标的标题，标题查询失败仍保留原回执', async () => {
+  const sender = liveAgent('session-sender')
+  const target = liveAgent('session-target', 'dsh-worker')
+  const reads = []
+  const { tools } = setup({ agents: [sender, target], services: {
+    sessionTitle: { get: () => undefined },
+    sessionQuery: { readTitle: async (id, signal) => {
+      reads.push(id)
+      assert.ok(signal instanceof AbortSignal)
+      if (reads.length > 1) throw new Error('title unavailable')
+      return { title: target.title }
+    } },
+  } })
+  const send = tools.get('send_agent_message')
+  const args = { to: target.id, content: '测试正文' }
+  const first = await send.execute(args, { agent: sender })
+  const meta = send.output.presentationMeta(args, first)
+  assert.equal(meta.to, target.id)
+  assert.equal(meta.targetTitle, 'dsh-worker')
+  assert.equal(meta.messageId, target.inbox.nextTurn[0].id)
+  const second = await send.execute(args, { agent: sender })
+  assert.equal(second.state, 'accepted')
+  assert.equal(second.targetTitle, undefined)
+  assert.equal(second.messageId, target.inbox.nextTurn[1].id)
+  assert.deepEqual(reads, [target.id, target.id])
+})
+
+test('标题读取期间取消发送，不向目标 Inbox 写入消息', async () => {
+  const sender = liveAgent('session-sender')
+  const target = liveAgent('session-target')
+  const controller = new AbortController()
+  const { tools } = setup({ agents: [sender, target], services: {
+    sessionTitle: { get: () => undefined },
+    sessionQuery: { readTitle: async () => { controller.abort(); return { title: '已取消' } } },
+  } })
+  await assert.rejects(tools.get('send_agent_message').execute(
+    { to: target.id, content: '测试正文' }, { agent: sender, signal: controller.signal },
+  ), { name: 'AbortError' })
+  assert.equal(target.inbox.nextTurn.length, 0)
+})
+
 test('默认 followup 允许 idle 会话并进入独立下一 turn', async () => {
   const sender = liveAgent('session-sender')
   const target = liveAgent('session-target')

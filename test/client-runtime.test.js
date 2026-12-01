@@ -105,6 +105,7 @@ async function harness(slug, options = {}) {
     useState: (value) => [value, () => {}],
     useCallback: (callback) => callback,
     useId: () => ':fixture:',
+    useEffect: callback => { callback() },
     Fragment: Symbol('Fragment'),
     useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
   }
@@ -115,8 +116,9 @@ async function harness(slug, options = {}) {
 
   const ctx = {
     sessions: {
+      refreshProjections: options.refreshProjections,
       list: {
-        getSnapshot: () => ({ ids: [], byId: options.sessions ?? {} }),
+        getSnapshot: () => ({ ids: [], byId: options.sessions ?? {}, projectionsBySession: options.projections ?? {}, phase: options.phase }),
         subscribe: (callback) => { sessionSubscribers.push(callback); return () => {} },
       },
     },
@@ -237,6 +239,55 @@ test('方案 C 发送工具区分发送中、收件箱接纳和失败，详情�
     }, useDisclosure })))
     assert.match(failed, /发送消息失败.*目标会话已归档/)
     assert.doesNotMatch(failed, /已接收|message-123/)
+  } finally {
+    await h.restore()
+  }
+})
+
+test('发件按当前 Zen Host 解析目标，旧记录随正确会话目录更新', async () => {
+  const raw = 'zen-conversation-9ac6dc7b-6a77-49a6-a09a-f7b44f0c2209'
+  const target = `zr~1234abcd~${raw}`
+  const sessions = { [raw]: { title: '本机同 ID' }, [`zr~ffffffff~${raw}`]: { title: '另一 Host 同 ID' } }
+  const calls = []
+  const projections = {}
+  const options = { currentChat: true, sessions, projections, phase: 'pending',
+    refreshProjections: async id => { calls.push(id) },
+  }
+  const h = await harness('host-scoped-target', options)
+  try {
+    h.client.apply(h.ctx)
+    const renderCard = h.components[h.registered.findIndex(entry => entry.key === 'send_agent_message')]
+    const block = { args: { complete: key => key === 'to', text: () => raw }, time: 1000 }
+    const render = (over = {}, sessionId = 'zr~1234abcd~source') => renderTree(renderCard({
+      phase: 'result', block: { ...block, ...over }, sessionId, useDisclosure: () => ({ expanded: false }),
+    }))
+    const initial = render()
+    assert.match(textOf(initial), new RegExp(raw))
+    assert.doesNotMatch(textOf(initial), /本机同 ID|另一 Host 同 ID/)
+    assert.deepEqual(calls, [])
+    options.phase = 'ready'
+    sessions[target] = { displayTitle: 'workspace' }
+    assert.match(textOf(render()), /workspace/)
+    assert.deepEqual(calls, [target])
+    findNodes(initial, node => node.props.role === 'link')[0].props.onClick()
+    assert.deepEqual(h.opened, [target])
+    projections[target] = { values: { title: 'dsh-worker' } }
+    assert.match(textOf(render()), /dsh-worker/)
+    sessions[target] = { title: 'dsh-worker renamed', displayTitle: 'dsh-worker renamed' }
+    assert.match(textOf(render()), /dsh-worker renamed/)
+    const failure = render({ isError: true, content: [{ type: 'text', text: '已归档' }] })
+    assert.match(textOf(failure), /dsh-worker renamed.*发送消息失败/)
+    assert.match(textOf(render({}, 'local-source')), /本机同 ID/)
+    delete sessions[target]
+    delete projections[target]
+    const resultOnly = render({ args: { complete: () => false }, meta: { to: raw, targetTitle: '投递时标题', messageId: 'receipt-1' } })
+    assert.match(textOf(resultOnly), /投递时标题/)
+    assert.doesNotMatch(textOf(resultOnly), /本机同 ID|另一 Host 同 ID/)
+    const virtualInput = `zr~ffffffff~${raw}`
+    const invalid = render({ isError: true, args: { complete: () => true, text: () => virtualInput } })
+    assert.match(textOf(invalid), /发送消息失败/)
+    assert.equal(findNodes(invalid, node => node.props.role === 'link').length, 0)
+    assert.doesNotMatch(textOf(invalid), /另一 Host 同 ID/)
   } finally {
     await h.restore()
   }

@@ -31,7 +31,7 @@ Typical scenarios: an orchestrator Agent dispatching work to a developer Agent, 
 
 ### Read message history in chat
 
-A speech bubble and blue stripe identify incoming messages. The sender name uses the current session title when available, then the title saved at delivery. Outgoing rows use a paper plane and show sending, inbox acceptance, or failure. If a message started a turn, the expanded incoming row explains that.
+A speech bubble and blue stripe identify incoming messages. The sender name uses the current session title when available, then the title saved at delivery. Outgoing rows use a paper plane and show sending, inbox acceptance, or failure. The target resolves on the host that owns the current conversation. Its current directory title takes precedence over the title saved at delivery. If a message started a turn, the expanded incoming row explains that.
 
 Standalone message rows require a Harness build with the relay rendering slots and standalone tool-row support. On older Harness builds, expand the incoming row to see the sender.
 
