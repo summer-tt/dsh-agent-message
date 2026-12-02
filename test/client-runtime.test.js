@@ -138,6 +138,7 @@ async function harness(slug, options = {}) {
     },
     locale: {
       getSnapshot: () => ({ active: options.locale ?? 'zh', revision: 0 }),
+      bind: options.bindLocale,
       subscribe: (callback) => { localeSubscribers.push(callback); return () => {} },
     },
     slots: {
@@ -268,6 +269,54 @@ test('跨会话 relay 折叠时显示当前标题和首句，同时保留展开�
     }
   } finally {
     await h.restore()
+  }
+})
+
+test('消息卡时间使用浏览器本地日期和 Chat 词条，当天省略日期，跨年保留年份', async () => {
+  const now = Date.now
+  const previousZone = process.env.TZ
+  process.env.TZ = 'America/New_York'
+  const options = { currentChat: true, locale: 'zh' }
+  const consulted = []
+  options.bindLocale = namespace => (key, { y, m, d }) => {
+    consulted.push([namespace, key])
+    if (options.locale === 'zh') return key === 'clock.md' ? `${m}月${d}日` : `${y}年${m}月${d}日`
+    return key === 'clock.md' ? `${m}/${d}` : `${y}-${m}-${d}`
+  }
+  let h
+  try {
+    h = await harness('message-clock', options)
+    h.client.apply(h.ctx)
+    const render = (time, kind = 'dsh-agent-message') => {
+      const source = { kind, form: 'relay', senderSessionId: 'session-sender' }
+      const message = { time, source, content: [{ type: 'text', text: '正文。' }] }
+      const tree = renderRelay(h, 'conversation.chat.context.relay', { sessionId: 'session-recipient', message, waking: false })
+      return findNodes(tree, node => node.type === 'time')[0]
+    }
+    // At this instant UTC is already December 2, but the browser is still on December 1.
+    Date.now = () => Date.parse('2026-12-02T04:50:00Z')
+    const today = Date.parse('2026-12-02T00:52:00Z')
+    const todayClock = render(today)
+    assert.equal(textOf(todayClock.children), '19:52')
+    assert.equal(todayClock.props.dateTime, '2026-12-02T00:52:00.000Z')
+    assert.equal(consulted.length, 0)
+    assert.equal(textOf(render(Date.parse('2026-12-01T00:52:00Z'), 'agent-message').children), '11月30日 19:52')
+    assert.equal(textOf(render(Date.parse('2025-12-31T14:05:00Z')).children), '2025年12月31日 09:05')
+    assert.deepEqual(consulted, [['chat', 'clock.md'], ['chat', 'clock.ymd']])
+    options.locale = 'en'
+    assert.equal(textOf(render(Date.parse('2026-12-01T00:52:00Z')).children), '11/30 19:52')
+    assert.equal(textOf(render(Date.parse('2025-12-31T14:05:00Z')).children), '2025-12-31 09:05')
+    // Spring-forward day has 23 hours. A timestamp 23h30 earlier is on the preceding local date.
+    Date.now = () => Date.parse('2026-03-09T03:45:00Z')
+    assert.equal(textOf(render(Date.parse('2026-03-08T04:15:00Z')).children), '3/7 23:15')
+    assert.equal(render(Infinity), undefined)
+    assert.equal(render(9e15), undefined)
+    assert.equal(render(null), undefined)
+  } finally {
+    Date.now = now
+    if (previousZone === undefined) delete process.env.TZ
+    else process.env.TZ = previousZone
+    await h?.restore()
   }
 })
 
