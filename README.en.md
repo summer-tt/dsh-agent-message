@@ -36,9 +36,9 @@ A speech bubble and blue stripe identify incoming messages. The sender name uses
 
 Click the card's empty space or the chevron to expand or collapse it. Select a session name to open that session on the current host. Remote navigation uses the host's sharing permissions.
 
-Cross-session messages and native subagent messages share a card style. The collapsed header shows the first informative sentence and image count after the title. The type label appears on subagent messages only. Expand the card to read the full body, preview images, and view available delivery details. Older records without a body still show the available image count. The Client computes the preview directly.
+Cross-session messages and native subagent messages share a card style. The collapsed header shows the first informative sentence and image count after the title. The type label appears on subagent messages only. Hover or focus a clipped preview to read the full short preview. Expand the card to read the full body, preview images, and view available delivery details. Older records without a body still show the available image count. The Client computes the preview directly.
 
-Standalone message rows require the Harness relay slots and standalone placement for the relevant tool. Older Harness builds may retain their existing incoming row or tool group. A subagent name links to its session when it resolves within the current session tree. Native send receipts show the data available in the record.
+Standalone message rows require the Harness relay slots and standalone placement for the relevant tool. Older Harness builds may retain their existing incoming row or tool group. An accessible subagent name opens its conversation in the native sidebar. The root agent name returns to the main conversation. A finished subagent remains accessible while its history is readable. Unavailable agents appear as plain names. Native send receipts show the data available in the record.
 
 ### Delivery modes (the `mode` parameter of `send_agent_message`)
 

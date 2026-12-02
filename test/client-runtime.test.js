@@ -107,7 +107,7 @@ async function harness(slug, options = {}) {
 
   const React = {
     createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
-    useState: (value) => [value, () => {}],
+    useState: (value) => [value, (next) => options.onState?.(next)],
     useCallback: (callback) => callback,
     useMemo: (factory) => factory(),
     useRef: (current) => ({ current }),
@@ -169,8 +169,8 @@ async function harness(slug, options = {}) {
     callback({ slots: ctx.slots, configForms })
   }
   if (options.sidebar) {
-    ctx.sidebarRightTabs = { get: kind => kind === 'subagentchat' ? {} : undefined };
-    ctx.sidebarRight = { mounted: { getSnapshot: () => options.sidebar.owner }, openResource: options.sidebar.open };
+    ctx.sidebarRightTabs = { get: kind => kind === 'subagentchat' ? {} : undefined }
+    ctx.sidebarRight = { mounted: { getSnapshot: () => options.sidebar.owner }, openResource: options.sidebar.open }
   }
   if (options.lackingWorkspace !== true) {
     ctx.uiWorkspace = { openSession: (sessionId) => { opened.push(sessionId); options.openSession?.(sessionId) } }
@@ -419,8 +419,11 @@ test('发件按当前 Zen Host 解析目标，旧记录随正确会话目录更�
 test('原生 relay 共用卡片并按持久发送方 ID 跳转，展开保留真实正文', async () => {
   const source = { kind: 'agent-message', form: 'relay', senderSessionId: 'child-id' }
   const openedAside = []
+  const stateUpdates = []
+  let childState = { openState: 'open', removed: false }
   const projections = { 'child-id': { state: 'ready', values: { subagent: { mode: 'continuable' } } } }
   const h = await harness('native-relay', { currentChat: true, ids: ['root-id'], sessions: { 'root-id': { title: '会话标题' } }, projections,
+    onState: next => stateUpdates.push(next), openChild: () => childState,
     sidebar: { owner: 'root-id', open: (...args) => openedAside.push(args) },
     subagentAddress: id => id === 'child-id' ? { childSessionId: id, parentSessionId: 'root-id', mode: 'continuable' } : undefined })
   try {
@@ -436,6 +439,11 @@ test('原生 relay 共用卡片并按持久发送方 ID 跳转，展开保留真
     assert.deepEqual(h.opened, [])
     assert.deepEqual(openedAside, [['dsh-resource://subagentchat/session/child-id?parent=root-id&mode=continuable',
       { kind: 'subagentchat', preferNewPane: true }]])
+    // The history can disappear after the directory projection advertised it.
+    childState = { openState: 'error', removed: true }
+    await findNodes(tree, node => node.props.role === 'link')[0].props.onClick()
+    assert.equal(openedAside.length, 1)
+    assert.equal(stateUpdates.at(-1), 'child-id')
     projections['child-id'] = { state: 'ready', values: {} }
     const deleted = renderRelay(h, 'conversation.chat.turn-trigger.relay', props)
     assert.match(textOf(deleted), /reviewer\/checker 发来消息/)
