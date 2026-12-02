@@ -27,11 +27,11 @@ function peerRelayBody(text, senderSessionId) {
     : text
 }
 
-function isNativeSenderBlock(text, senderSessionId) {
+function nativeSenderAddress(text, senderSessionId) {
   // Older Core relays used the Session ID and omitted the trailing space.
-  if (text === `Agent ${senderSessionId} sent a message:`) return true
+  if (text === `Agent ${senderSessionId} sent a message:`) return senderSessionId
   const address = nativeSenderBlock.exec(text)?.[1]
-  return address !== undefined && (address === senderSessionId || nativeAgentPath.test(address))
+  return address !== undefined && (address === senderSessionId || nativeAgentPath.test(address)) ? address : undefined
 }
 
 function clipSentence(sentence, maxGraphemes) {
@@ -65,26 +65,29 @@ export function previewForBody(body, imageCount = 0, maxGraphemes = defaultMaxGr
 }
 
 /**
- * Derive a preview from the durable source and content of a received message.
+ * Read the durable content of a relay for display. The native sender address is a label.
  * @param {{ source?: { kind?: string, form?: string, senderSessionId?: string }, content?: readonly object[] }} message
- * @param {number} maxGraphemes - Positive display budget, including the truncation ellipsis.
- * @returns {{ text: string | null, imageCount: number }}
+ * @returns {{ body: string, images: object[], senderAddress: string | undefined }}
  */
-export function previewForRelay({ source, content }, maxGraphemes = defaultMaxGraphemes) {
+export function relayDisplayContent({ source, content }) {
   const parts = Array.isArray(content) ? content : []
   const senderSessionId = source?.senderSessionId
   const kind = source?.form === 'relay' && typeof senderSessionId === 'string' && senderSessionId
     ? source.kind : undefined
   const text = []
-  let imageCount = 0
+  const images = []
+  let senderAddress
   for (const [index, part] of parts.entries()) {
     if (part?.type === 'image' && typeof part.attachment?.attachmentId === 'string' && part.attachment.attachmentId) {
-      imageCount += 1
+      images.push({ attachment: part.attachment })
     }
     if (part?.type !== 'text' || typeof part.text !== 'string') continue
     // Core's native sender attribution occupies its own first text block.
-    if (index === 0 && kind === 'agent-message' && isNativeSenderBlock(part.text, senderSessionId)) continue
+    if (index === 0 && kind === 'agent-message') {
+      senderAddress = nativeSenderAddress(part.text, senderSessionId)
+      if (senderAddress !== undefined) continue
+    }
     text.push(index === 0 && kind === 'dsh-agent-message' ? peerRelayBody(part.text, senderSessionId) : part.text)
   }
-  return previewForBody(text.join('\n'), imageCount, maxGraphemes)
+  return { body: text.join('\n'), images, senderAddress }
 }

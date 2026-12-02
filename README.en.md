@@ -36,7 +36,9 @@ A speech bubble and blue stripe identify incoming messages. The sender name uses
 
 Click the card's empty space or the chevron to expand or collapse it. Select a session name to open that session on the current host. Remote navigation uses the host's sharing permissions.
 
-Standalone message rows require a Harness build with the relay rendering slots and standalone tool-row support. On older Harness builds, expand the incoming row to see the sender.
+Cross-session messages and native subagent messages share a card style. The collapsed header shows the first informative sentence and image count after the title. The type label appears on subagent messages only. Expand the card to read the full body, preview images, and view available delivery details. Older records without a body still show the available image count. The Client computes the preview directly.
+
+Standalone message rows require the Harness relay slots and standalone placement for the relevant tool. Older Harness builds may retain their existing incoming row or tool group. A subagent name links to its session when it resolves within the current session tree. Native send receipts show the data available in the record.
 
 ### Delivery modes (the `mode` parameter of `send_agent_message`)
 
@@ -140,6 +142,8 @@ dsh-agent-message/
 ```
 
 ## Development validation
+
+After editing the preview module, run `pnpm build:client` to update the preview code in the browser entry. `pnpm test` checks that both copies match.
 
 ```sh
 pnpm test

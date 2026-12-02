@@ -124,6 +124,7 @@ async function harness(slug, options = {}) {
   const ctx = {
     sessions: {
       refreshProjections: options.refreshProjections,
+      subagentAddress: options.subagentAddress,
       list: {
         getSnapshot: () => ({ ids: options.ids ?? Object.keys(options.sessions ?? {}),
           byId: options.sessions ?? {}, projectionsBySession: options.projections ?? {}, phase: options.phase ?? 'ready' }),
@@ -131,7 +132,7 @@ async function harness(slug, options = {}) {
       },
     },
     locale: {
-      getSnapshot: () => ({ active: 'zh', revision: 0 }),
+      getSnapshot: () => ({ active: options.locale ?? 'zh', revision: 0 }),
       subscribe: (callback) => { localeSubscribers.push(callback); return () => {} },
     },
     slots: {
@@ -227,7 +228,7 @@ function textOf(tree) {
   return tree.map(node => typeof node === 'object' ? textOf(node.children) : node).join('')
 }
 
-test('方案 C relay slots 匹配 typed source，折叠显示当前会话标题并独立支持跳转', async () => {
+test('跨会话 relay 折叠时显示当前标题和首句，同时保留展开和跳转', async () => {
   const sessions = { 'session-sender': { displayTitle: '当前会话名' } }
   const h = await harness('relay-slot', { currentChat: true, sessions })
   try {
@@ -236,21 +237,21 @@ test('方案 C relay slots 匹配 typed source，折叠显示当前会话标题�
       const index = h.registered.findIndex(entry => entry.name === name)
       assert.notEqual(index, -1)
       const selector = h.registered[index].select
-      const data = { content: [{ type: 'text', text: '<dsh-agent-message>{"senderSessionId":"wrong"}</dsh-agent-message>\n\n正文' }],
+      const data = { content: [{ type: 'text', text: '<dsh-agent-message>{"senderSessionId":"session-sender"}</dsh-agent-message>\n\n正文。后续详情。' }],
         time: 1000, source: { kind: 'dsh-agent-message', form: 'relay', senderSessionId: 'session-sender', senderTitle: '旧标题' } }
       assert.equal(selector({ message: { ...data, source: { kind: 'user' } } }), null)
       const matched = selector({ message: data })
       assert.equal(matched, data.source)
       const card = h.components[index]({ sessionId: 'session-recipient', message: data, matched, waking })
       const collapsed = renderTree(card)
-      assert.match(textOf(collapsed), /当前会话名 发来消息/)
-      assert.doesNotMatch(textOf(collapsed), /旧标题|正文|触发/)
+      assert.match(textOf(collapsed), /当前会话名 发来消息· 正文。/)
+      assert.doesNotMatch(textOf(collapsed), /旧标题|后续详情|触发|子 Agent|dsh-agent-message/)
       const [link] = findNodes(collapsed, node => node.props.role === 'link')
       link.props.onClick()
       assert.equal(h.opened.at(-1), 'session-sender')
       const expanded = renderTree({ ...card, props: { ...card.props, disclosure: { expanded: true } } })
       const [body] = findNodes(expanded, node => node.props.className === 'agent-msg-card-text')
-      assert.equal(textOf(body.children), '正文')
+      assert.equal(textOf(body.children), '正文。后续详情。')
       assert.equal(body.props.tabIndex, 0)
       assert.equal(body.props['aria-label'], '收件正文')
       assert.equal(textOf(expanded).includes('这条消息开启了本轮对话'), waking)
@@ -401,6 +402,81 @@ test('发件按当前 Zen Host 解析目标，旧记录随正确会话目录更�
     assert.match(textOf(invalid), /发送消息失败/)
     assert.equal(findNodes(invalid, node => node.props.role === 'link').length, 0)
     assert.doesNotMatch(textOf(invalid), /另一 Host 同 ID/)
+  } finally {
+    await h.restore()
+  }
+})
+
+test('原生 relay 共用卡片并按持久发送方 ID 跳转，展开保留真实正文', async () => {
+  const source = { kind: 'agent-message', form: 'relay', senderSessionId: 'child-id' }
+  const h = await harness('native-relay', { currentChat: true, ids: ['root-id'], sessions: { 'root-id': {} },
+    subagentAddress: id => id === 'child-id' ? { childSessionId: id, parentSessionId: 'root-id', mode: 'continuable' } : undefined })
+  try {
+    h.client.apply(h.ctx)
+    const content = [{ type: 'text', text: 'Agent reviewer/checker sent a message: ' },
+      { type: 'text', text: 'Agent lead sent a message: 这是业务正文。继续处理。' }]
+    const props = { sessionId: 'root-id', message: { source, content, time: 1000 }, waking: true }
+    const tree = renderRelay(h, 'conversation.chat.turn-trigger.relay', props)
+    assert.match(textOf(tree), /reviewer\/checker 发来消息子 Agent· Agent lead sent a message: 这是业务正文。/)
+    assert.match(textOf(tree), /继续处理。.*这条消息开启了本轮对话/)
+    assert.doesNotMatch(textOf(tree), /reviewer\/checker sent a message:/)
+    findNodes(tree, node => node.props.role === 'link')[0].props.onClick()
+    assert.deepEqual(h.opened, ['child-id'])
+    const old = renderRelay(h, 'conversation.chat.context.relay', { ...props, waking: false, message: { source, time: 1000 } }, { expanded: false })
+    assert.equal(findNodes(old, node => node.props.className === 'agent-msg-card-preview').length, 0)
+    assert.match(textOf(old), /child-id 发来消息子 Agent/)
+  } finally {
+    await h.restore()
+  }
+})
+
+test('原生发件用实际调用参数与子 Agent 目录，保留原工具详情和失败状态', async () => {
+  const catalog = (id, name) => ({ values: { subagentCatalog: [{ id, name, mode: 'continuable' }] } })
+  const root = 'zr~1234abcd~root-id'
+  const reviewer = 'zr~1234abcd~reviewer-id'
+  const checker = 'zr~1234abcd~checker-id'
+  const projections = { [root]: catalog('reviewer-id', 'reviewer'), [reviewer]: catalog('checker-id', 'checker') }
+  const sessions = { [root]: {}, [reviewer]: { origin: 'subagent', parentId: root },
+    [checker]: { origin: 'subagent', parentId: reviewer }, 'reviewer/checker': { title: '本机同名会话' },
+    'zr~1234abcd~unrelated': { title: '同一 Host 的其他会话' } }
+  const subagentAddress = id => sessions[id]?.parentId ? { childSessionId: id, parentSessionId: sessions[id].parentId, mode: 'continuable' } : undefined
+  const h = await harness('native-send', { currentChat: true, sessions, ids: [root], projections, subagentAddress })
+  try {
+    h.client.apply(h.ctx)
+    const index = h.registered.findIndex(entry => entry.name === 'tool.call.toolview' && entry.key === 'send_message')
+    assert.equal(h.registered[index].priority, -10)
+    const renderCard = h.components[index]
+    const args = fields => ({ complete: key => Object.hasOwn(fields, key), text: key => fields[key] })
+    const block = { args: args({ agent: 'reviewer/checker', message: '第一句。第二句。' }), callTime: 1000, time: 2000,
+      content: [{ type: 'text', text: 'message delivered to agent reviewer/checker' }] }
+    let inspected = false
+    const render = (over = {}, phase = 'result', expanded = true) => renderTree(renderCard({
+      sessionId: root, toolName: 'send_message', phase, block: { ...block, ...over },
+      inspect: () => { inspected = true }, useDisclosure: () => ({ expanded }),
+    }))
+    const accepted = render()
+    assert.match(textOf(accepted), /reviewer\/checker.*子 Agent· 第一句。.*收件箱已接收.*第一句。第二句。.*message delivered to agent reviewer\/checker/)
+    assert.doesNotMatch(textOf(accepted), /复制 ID|本机同名会话/)
+    assert.equal(findNodes(accepted, node => node.type === 'time')[0].props.dateTime, new Date(1000).toISOString())
+    findNodes(accepted, node => node.props.role === 'link')[0].props.onClick()
+    assert.deepEqual(h.opened, [checker])
+    findNodes(accepted, node => node.props.className === 'agent-msg-card-inspect')[0].props.onClick()
+    assert.equal(inspected, true)
+
+    const legacy = render({ args: args({ agent_id: 'checker-id' }), content: [] })
+    assert.equal(findNodes(legacy, node => node.props.className === 'agent-msg-card-preview').length, 0)
+    findNodes(legacy, node => node.props.role === 'link')[0].props.onClick()
+    assert.deepEqual(h.opened, [checker, checker])
+    const oldTeamReceipt = render({ args: args({ target: 'reviewer/checker', message: '历史正文。' }),
+      content: [{ type: 'text', text: '{"messageId":"message-demo-team-1","status":"accepted"}' }] })
+    assert.match(textOf(oldTeamReceipt), /reviewer\/checker.*历史正文。.*message-demo-team-1/)
+    const failed = render({ isError: true, content: [{ type: 'text', text: '目标已归档。' }] })
+    assert.match(textOf(failed), /发送消息失败子 Agent· 第一句。.*目标已归档。/)
+    assert.doesNotMatch(textOf(failed), /收件箱已接收|复制 ID/)
+    assert.match(textOf(render({}, 'preparing', false)), /发送中/)
+    assert.doesNotMatch(textOf(render({}, 'preparing', false)), /第一句。|收件箱已接收/)
+    const unrelated = render({ args: args({ agent: 'unrelated' }), isError: true })
+    assert.equal(findNodes(unrelated, node => node.props.role === 'link').length, 0)
   } finally {
     await h.restore()
   }
@@ -734,7 +810,9 @@ test('收件 relay 的原生 image parts 只在展开后经 Core 画廊按序惰
     const collapsed = renderRelay(h, 'conversation.chat.context.relay', props, { expanded: false })
     assert.equal(galleryCalls(h).length, 0, 'collapsed card must not render the gallery')
     assert.deepEqual(h.imageLoads, [], 'collapsed card must not start an image read')
-    assert.doesNotMatch(textOf(collapsed), /正文|blob:/)
+    assert.match(textOf(collapsed), /正文· 2 张图片/)
+    assert.doesNotMatch(textOf(collapsed), /blob:/)
+    assert.equal(findNodes(collapsed, node => node.props.className === 'agent-msg-card-text').length, 0)
 
     const expanded = renderRelay(h, 'conversation.chat.context.relay', props)
     const [gallery] = galleryCalls(h)
@@ -831,6 +909,8 @@ test('收件 image part 缺少 attachment、或 ref 无 attachmentId 时只在�
     const imageOnlyTree = renderRelay(h, 'conversation.chat.context.relay', { sessionId: 'session-recipient', message: imageOnly, waking: false })
     assert.equal(findNodes(imageOnlyTree, node => node.props.className === 'agent-msg-card-text').length, 0)
     assert.equal(findNodes(imageOnlyTree, node => node.props['data-agent-msg-images'] !== undefined).length, 1)
+    const [imageOnlyPreview] = findNodes(imageOnlyTree, node => node.props.className === 'agent-msg-card-preview-text')
+    assert.equal(textOf(imageOnlyPreview.children), '· 1 张图片')
     // Parts this card cannot render (files, unknown blocks) still defer to the native context row.
     assert.equal(h.registered[index].select({ message: { ...message, content: [{ type: 'file', attachment: { name: 'a.txt' } }] } }), null)
   } finally {
@@ -872,7 +952,11 @@ test('发件卡片按 meta.imageRefs 顺序在展开后经 Chat 授权的 loadIm
     const render = (expanded, over = {}) => renderTree(renderCard({ sessionId: 'session-source', phase: 'result', block: { ...block, ...over },
       loadImage, renderFactorySlot: factorySeat(h.factoryRenders), useDisclosure: () => ({ expanded }) }))
 
-    render(false)
+    const collapsed = render(false)
+    assert.match(textOf(collapsed), /原始正文· 2 张图片/)
+    const oldWithoutBody = render(false, { args: { complete: () => false } })
+    assert.match(textOf(oldWithoutBody), /· 2 张图片/)
+    assert.doesNotMatch(textOf(oldWithoutBody), /原始正文/)
     assert.equal(galleryCalls(h).length, 0, 'collapsed card must not render the gallery')
     assert.deepEqual(loaded, [])
 

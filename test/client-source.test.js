@@ -143,6 +143,6 @@ test('图片预览复用 Core 原生画廊与会话作用域 loader，不读 byt
   assert.match(sent, /loadImage\b/)
   assert.doesNotMatch(sent, /uiConversation|conversationLoader/)
   // Only durable refs reach the gallery; relay selection args and inline bytes never do.
-  assert.match(source, /type === "image" && typeof part\.attachment\?\.attachmentId === "string"/)
+  assert.match(source, /type === 'image' && typeof part\.attachment\?\.attachmentId === 'string'/)
   assert.doesNotMatch(source, /\.data\b.*base64/)
 })

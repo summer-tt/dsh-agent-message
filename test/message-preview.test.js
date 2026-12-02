@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { previewForBody, previewForRelay } from '../src/message-preview.js'
+import { previewForBody, relayDisplayContent } from '../src/message-preview.js'
+
+function previewForRelay(message, maxGraphemes) {
+  const { body, images } = relayDisplayContent(message)
+  return previewForBody(body, images.length, maxGraphemes)
+}
 
 const senderSessionId = 'b7b620da-0cf4-4403-a4e6-914daf66a2c2'
 const peerSource = { kind: 'dsh-agent-message', form: 'relay', protocolVersion: 1, senderSessionId }
