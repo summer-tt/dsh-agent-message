@@ -513,7 +513,9 @@ test('原生发件用实际调用参数与子 Agent 目录，保留原工具详�
     const legacy = render({ args: args({ agent_id: 'checker-id' }), content: [] })
     assert.equal(findNodes(legacy, node => node.props.className === 'agent-msg-card-preview').length, 0)
     await findNodes(legacy, node => node.props.role === 'link')[0].props.onClick()
-    assert.deepEqual(openedAside.map(([address]) => address), [nativeAddress, nativeAddress])
+    const legacyVirtual = render({ args: args({ agent_id: checker }), content: [] })
+    await findNodes(legacyVirtual, node => node.props.role === 'link')[0].props.onClick()
+    assert.deepEqual(openedAside.map(([address]) => address), [nativeAddress, nativeAddress, nativeAddress])
     const oldTeamReceipt = render({ args: args({ target: 'reviewer/checker', message: '历史正文。' }),
       content: [{ type: 'text', text: '{"messageId":"message-demo-team-1","status":"accepted"}' }] })
     assert.match(textOf(oldTeamReceipt), /reviewer\/checker.*历史正文。.*message-demo-team-1/)
