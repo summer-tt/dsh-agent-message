@@ -125,6 +125,11 @@ async function harness(slug, options = {}) {
     sessions: {
       refreshProjections: options.refreshProjections,
       subagentAddress: options.subagentAddress,
+      using: async (address, { signal }, callback) => {
+        signal.throwIfAborted()
+        const snapshot = options.openChild?.(address) ?? { openState: 'open', removed: false }
+        return callback({ binding: { session: { getSnapshot: () => snapshot } } })
+      },
       list: {
         getSnapshot: () => ({ ids: options.ids ?? Object.keys(options.sessions ?? {}),
           byId: options.sessions ?? {}, projectionsBySession: options.projections ?? {}, phase: options.phase ?? 'ready' }),
@@ -162,6 +167,10 @@ async function harness(slug, options = {}) {
   ctx.inject = (_deps, callback) => {
     if (options.lackingConfigForms === true) return
     callback({ slots: ctx.slots, configForms })
+  }
+  if (options.sidebar) {
+    ctx.sidebarRightTabs = { get: kind => kind === 'subagentchat' ? {} : undefined };
+    ctx.sidebarRight = { mounted: { getSnapshot: () => options.sidebar.owner }, openResource: options.sidebar.open };
   }
   if (options.lackingWorkspace !== true) {
     ctx.uiWorkspace = { openSession: (sessionId) => { opened.push(sessionId); options.openSession?.(sessionId) } }
@@ -409,7 +418,10 @@ test('发件按当前 Zen Host 解析目标，旧记录随正确会话目录更�
 
 test('原生 relay 共用卡片并按持久发送方 ID 跳转，展开保留真实正文', async () => {
   const source = { kind: 'agent-message', form: 'relay', senderSessionId: 'child-id' }
-  const h = await harness('native-relay', { currentChat: true, ids: ['root-id'], sessions: { 'root-id': {} },
+  const openedAside = []
+  const projections = { 'child-id': { state: 'ready', values: { subagent: { mode: 'continuable' } } } }
+  const h = await harness('native-relay', { currentChat: true, ids: ['root-id'], sessions: { 'root-id': { title: '会话标题' } }, projections,
+    sidebar: { owner: 'root-id', open: (...args) => openedAside.push(args) },
     subagentAddress: id => id === 'child-id' ? { childSessionId: id, parentSessionId: 'root-id', mode: 'continuable' } : undefined })
   try {
     h.client.apply(h.ctx)
@@ -420,8 +432,21 @@ test('原生 relay 共用卡片并按持久发送方 ID 跳转，展开保留真
     assert.match(textOf(tree), /reviewer\/checker 发来消息子 Agent· Agent lead sent a message: 这是业务正文。/)
     assert.match(textOf(tree), /继续处理。.*这条消息开启了本轮对话/)
     assert.doesNotMatch(textOf(tree), /reviewer\/checker sent a message:/)
-    findNodes(tree, node => node.props.role === 'link')[0].props.onClick()
-    assert.deepEqual(h.opened, ['child-id'])
+    await findNodes(tree, node => node.props.role === 'link')[0].props.onClick()
+    assert.deepEqual(h.opened, [])
+    assert.deepEqual(openedAside, [['dsh-resource://subagentchat/session/child-id?parent=root-id&mode=continuable',
+      { kind: 'subagentchat', preferNewPane: true }]])
+    projections['child-id'] = { state: 'ready', values: {} }
+    const deleted = renderRelay(h, 'conversation.chat.turn-trigger.relay', props)
+    assert.match(textOf(deleted), /reviewer\/checker 发来消息/)
+    assert.doesNotMatch(textOf(deleted), /无法打开此会话/)
+    assert.equal(findNodes(deleted, node => node.props.role === 'link').length, 0)
+    const lead = renderRelay(h, 'conversation.chat.turn-trigger.relay', { ...props, sessionId: 'child-id',
+      message: { ...props.message, source: { ...source, senderSessionId: 'root-id' },
+        content: [{ type: 'text', text: 'Agent lead sent a message: ' }, { type: 'text', text: '继续处理。' }] } })
+    assert.doesNotMatch(textOf(lead), /会话标题/)
+    await findNodes(lead, node => node.props.role === 'link')[0].props.onClick()
+    assert.deepEqual(h.opened, ['root-id'])
     const old = renderRelay(h, 'conversation.chat.context.relay', { ...props, waking: false, message: { source, time: 1000 } }, { expanded: false })
     assert.equal(findNodes(old, node => node.props.className === 'agent-msg-card-preview').length, 0)
     assert.match(textOf(old), /child-id 发来消息子 Agent/)
@@ -435,12 +460,16 @@ test('原生发件用实际调用参数与子 Agent 目录，保留原工具详�
   const root = 'zr~1234abcd~root-id'
   const reviewer = 'zr~1234abcd~reviewer-id'
   const checker = 'zr~1234abcd~checker-id'
-  const projections = { [root]: catalog('reviewer-id', 'reviewer'), [reviewer]: catalog('checker-id', 'checker') }
+  const projections = { [root]: catalog(reviewer, 'reviewer') }
+  const lookups = []
+  const openedAside = []
   const sessions = { [root]: {}, [reviewer]: { origin: 'subagent', parentId: root },
     [checker]: { origin: 'subagent', parentId: reviewer }, 'reviewer/checker': { title: '本机同名会话' },
     'zr~1234abcd~unrelated': { title: '同一 Host 的其他会话' } }
   const subagentAddress = id => sessions[id]?.parentId ? { childSessionId: id, parentSessionId: sessions[id].parentId, mode: 'continuable' } : undefined
-  const h = await harness('native-send', { currentChat: true, sessions, ids: [root], projections, subagentAddress })
+  const h = await harness('native-send', { currentChat: true, sessions, ids: [root], projections, subagentAddress,
+    refreshProjections: async id => { lookups.push(id) },
+    sidebar: { owner: root, open: (...args) => openedAside.push(args) } })
   try {
     h.client.apply(h.ctx)
     const index = h.registered.findIndex(entry => entry.name === 'tool.call.toolview' && entry.key === 'send_message')
@@ -454,19 +483,29 @@ test('原生发件用实际调用参数与子 Agent 目录，保留原工具详�
       sessionId: root, toolName: 'send_message', phase, block: { ...block, ...over },
       inspect: () => { inspected = true }, useDisclosure: () => ({ expanded }),
     }))
+    const pendingDirectory = render()
+    assert.deepEqual(lookups, [reviewer])
+    assert.equal(findNodes(pendingDirectory, node => node.props.role === 'link').length, 0)
+    assert.doesNotMatch(textOf(pendingDirectory), /无法打开此会话/)
+    projections[reviewer] = catalog(checker, 'checker')
+    render()
+    assert.deepEqual(lookups, [reviewer, checker])
+    projections[checker] = { state: 'ready', values: { subagent: { mode: 'continuable' } } }
     const accepted = render()
     assert.match(textOf(accepted), /reviewer\/checker.*子 Agent· 第一句。.*收件箱已接收.*第一句。第二句。.*message delivered to agent reviewer\/checker/)
     assert.doesNotMatch(textOf(accepted), /复制 ID|本机同名会话/)
     assert.equal(findNodes(accepted, node => node.type === 'time')[0].props.dateTime, new Date(1000).toISOString())
-    findNodes(accepted, node => node.props.role === 'link')[0].props.onClick()
-    assert.deepEqual(h.opened, [checker])
+    await findNodes(accepted, node => node.props.role === 'link')[0].props.onClick()
+    const nativeAddress = `dsh-resource://subagentchat/session/${encodeURIComponent(checker)}?${new URLSearchParams({ parent: reviewer, mode: 'continuable' })}`
+    assert.deepEqual(openedAside, [[nativeAddress, { kind: 'subagentchat', preferNewPane: true }]])
+    assert.deepEqual(h.opened, [])
     findNodes(accepted, node => node.props.className === 'agent-msg-card-inspect')[0].props.onClick()
     assert.equal(inspected, true)
 
     const legacy = render({ args: args({ agent_id: 'checker-id' }), content: [] })
     assert.equal(findNodes(legacy, node => node.props.className === 'agent-msg-card-preview').length, 0)
-    findNodes(legacy, node => node.props.role === 'link')[0].props.onClick()
-    assert.deepEqual(h.opened, [checker, checker])
+    await findNodes(legacy, node => node.props.role === 'link')[0].props.onClick()
+    assert.deepEqual(openedAside.map(([address]) => address), [nativeAddress, nativeAddress])
     const oldTeamReceipt = render({ args: args({ target: 'reviewer/checker', message: '历史正文。' }),
       content: [{ type: 'text', text: '{"messageId":"message-demo-team-1","status":"accepted"}' }] })
     assert.match(textOf(oldTeamReceipt), /reviewer\/checker.*历史正文。.*message-demo-team-1/)
@@ -477,6 +516,11 @@ test('原生发件用实际调用参数与子 Agent 目录，保留原工具详�
     assert.doesNotMatch(textOf(render({}, 'preparing', false)), /第一句。|收件箱已接收/)
     const unrelated = render({ args: args({ agent: 'unrelated' }), isError: true })
     assert.equal(findNodes(unrelated, node => node.props.role === 'link').length, 0)
+    assert.doesNotMatch(textOf(unrelated), /无法打开此会话/)
+    projections[checker] = { state: 'error', error: { code: 'subagent/not-found' }, values: {} }
+    assert.equal(findNodes(render(), node => node.props.role === 'link').length, 0)
+    projections[reviewer] = catalog('zr~ffffffff~checker-id', 'checker')
+    assert.equal(findNodes(render(), node => node.props.role === 'link').length, 0)
   } finally {
     await h.restore()
   }
