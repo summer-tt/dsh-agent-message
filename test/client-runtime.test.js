@@ -41,6 +41,9 @@ class FakeElement {
  * 装载客户端模块并提供 0.2.2 形状的 ctx。
  * @param slug - 每个用例独立的模块实例后缀，避免 ESM 缓存串场。
  * @param options.lackingWorkspace - 省略 uiWorkspace 服务，验证静默降级。
+ * @param options.imageUrls - 由 uiConversation.imageUrl 解析的 attachmentId → URL；缺省时省略该服务。
+ * @param options.cachedImageUrls - 由 uiConversation.peekImageUrl 同步读出的 attachmentId → URL。
+ * @param options.imageFailure - imageUrl 对指定 attachmentId 的拒绝原因。
  */
 async function harness(slug, options = {}) {
   const cleanups = []
@@ -53,6 +56,8 @@ async function harness(slug, options = {}) {
   const observers = []
   const configWrites = []
   const configNamespaces = []
+  const imageLoads = []
+  const factoryRenders = []
   const configForm = {
     getSnapshot: () => ({
       status: 'ready',
@@ -104,6 +109,8 @@ async function harness(slug, options = {}) {
     createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
     useState: (value) => [value, () => {}],
     useCallback: (callback) => callback,
+    useMemo: (factory) => factory(),
+    useRef: (current) => ({ current }),
     useId: () => ':fixture:',
     useEffect: callback => { callback() },
     Fragment: Symbol('Fragment'),
@@ -139,6 +146,18 @@ async function harness(slug, options = {}) {
       if (typeof cleanup === 'function') cleanups.push(cleanup)
     },
   }
+  if (options.imageUrls !== undefined) {
+    // Mirrors Core uiConversation.imageUrl/peekImageUrl (assembly.ts:312/322): scoped by the
+    // caller-supplied sessionId and keyed by attachmentId inside HistoricalImageCache.
+    ctx.uiConversation = {
+      imageUrl: (sessionId, attachment) => {
+        imageLoads.push({ sessionId, attachmentId: attachment.attachmentId })
+        const failure = options.imageFailure?.[attachment.attachmentId]
+        return failure ? Promise.reject(new Error(failure)) : Promise.resolve(options.imageUrls[attachment.attachmentId])
+      },
+      peekImageUrl: (_sessionId, attachment) => options.cachedImageUrls?.[attachment.attachmentId],
+    }
+  }
   ctx.inject = (_deps, callback) => {
     if (options.lackingConfigForms === true) return
     callback({ slots: ctx.slots, configForms })
@@ -146,6 +165,25 @@ async function harness(slug, options = {}) {
   if (options.lackingWorkspace !== true) {
     ctx.uiWorkspace = { openSession: (sessionId) => { opened.push(sessionId); options.openSession?.(sessionId) } }
   }
+  // cordis semantics (vendor/cordis/src/reflect.ts): `ctx.get(name)` is the supported optional read and
+  // yields undefined for an absent service; a direct `ctx.<service>` read of a service this plugin did
+  // not inject throws, and the slot error boundary then blanks the whole row. Track every such read so
+  // a test can prove a component never touches an optional service during its own render.
+  const undeclared = []
+  // Registered optional services: `ctx.get(name)` resolves them like cordis does for a mounted service.
+  // configForms deliberately stays off this root (it only exists inside the ctx.inject child scope),
+  // so TechnicalDetails falls back to its recorded setting exactly as in the real composition.
+  ctx.get = (name) => (name !== 'configForms' && Object.hasOwn(ctx, name) ? ctx[name] : undefined)
+  const injected = new Set(['slots', 'sessions', 'uiWorkspace', 'locale', 'configForms'])
+  const guarded = new Proxy(ctx, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && !injected.has(prop) && !(prop in target)) {
+        undeclared.push(prop)
+        throw new Error(`cannot get property "${prop}" without inject`)
+      }
+      return Reflect.get(target, prop, receiver)
+    },
+  })
 
   async function restore() {
     for (const cleanup of cleanups.reverse()) await cleanup()
@@ -155,7 +193,20 @@ async function harness(slug, options = {}) {
     globalThis.window = previous.window
   }
 
-  return { client, ctx, document, body, listeners, registered, components, opened, observers, sessionSubscribers, localeSubscribers, configWrites, configNamespaces, configForm, restore }
+  return { client, ctx: guarded, rawCtx: ctx, undeclared, document, body, listeners, registered, components, opened, observers, sessionSubscribers, localeSubscribers, configWrites, configNamespaces, configForm, imageLoads, factoryRenders, restore }
+}
+
+/**
+ * 框架注入的 Factory seat（对应 Core scoped-slots.tsx:603 的 renderFactorySlot）：
+ * 记录调用并返回带标记的节点，让断言能区分“渲染了 gallery”与“没有”。
+ * @param factoryRenders - 共享的调用记录数组。
+ */
+function factorySeat(factoryRenders, missing = []) {
+  return (name, input) => {
+    factoryRenders.push({ name, input })
+    if (missing.includes(name)) return null
+    return { type: 'factory:' + name, props: { children: [], ...input } }
+  }
 }
 
 function renderTree(node) {
@@ -638,6 +689,223 @@ test('0.2.x turn-trigger 里的 relay 被剥离协议头并补出发送方链接
     assert.equal(line.dataset.agentMsgSessionId, 'session-sender')
     assert.equal(line.getAttribute('role'), 'link')
     assert.match(line.textContent, /session-sender/)
+  } finally {
+    await h.restore()
+  }
+})
+
+const PNG = { attachmentId: 'sha256:' + 'a1'.repeat(32), mediaType: 'image/png', bytes: 120, width: 640, height: 480, name: 'shot.png' }
+const JPEG = { attachmentId: 'sha256:' + 'b2'.repeat(32), mediaType: 'image/jpeg', bytes: 90, width: 320, height: 240 }
+const relaySource = { kind: 'dsh-agent-message', form: 'relay', senderSessionId: 'session-sender', senderTitle: '发送方' }
+
+/** 按 Core 的 Factory seat 调用记录取第一条 gallery 调用（conversation.images.content）。 */
+function galleryCalls(h) {
+  return h.factoryRenders.filter((call) => call.name === 'conversation.images.content')
+}
+
+/**
+ * 渲染一个已匹配的收件 relay 卡片。RelayCard 自己持有 disclosure 状态，所以展开态沿用
+ * 既有 relay 测试的做法：对返回的卡片元素覆盖 disclosure 后再渲染。
+ * @param h - harness。
+ * @param slotName - relay 链 slot 名。
+ * @param props - message / sessionId / waking。
+ * @param options.expanded - 是否展开。
+ * @param options.missing - 未注册的 Factory 名（模拟未挂载 ui-attachment）。
+ */
+function renderRelay(h, slotName, props, { expanded = true, missing = [] } = {}) {
+  const index = h.registered.findIndex(entry => entry.name === slotName)
+  const matched = h.registered[index].select({ message: props.message })
+  const card = h.components[index]({ ...props, matched, renderFactorySlot: factorySeat(h.factoryRenders, missing) })
+  return renderTree(expanded ? { ...card, props: { ...card.props, disclosure: { expanded: true } } } : card)
+}
+
+test('收件 relay 的原生 image parts 只在展开后经 Core 画廊按序惰性加载', async () => {
+  const h = await harness('relay-images', { currentChat: true, sessions: { 'session-sender': {} },
+    imageUrls: { [PNG.attachmentId]: 'blob:png', [JPEG.attachmentId]: 'blob:jpeg' } })
+  try {
+    h.client.apply(h.ctx)
+    const message = { time: 1000, source: relaySource, content: [
+      { type: 'image', attachment: PNG }, { type: 'text', text: '正文' }, { type: 'image', attachment: JPEG },
+    ] }
+    const props = { sessionId: 'session-recipient', message, waking: false }
+    const index = h.registered.findIndex(entry => entry.name === 'conversation.chat.context.relay')
+    assert.equal(h.registered[index].select({ message }), relaySource, 'image parts must not disqualify the relay source')
+
+    const collapsed = renderRelay(h, 'conversation.chat.context.relay', props, { expanded: false })
+    assert.equal(galleryCalls(h).length, 0, 'collapsed card must not render the gallery')
+    assert.deepEqual(h.imageLoads, [], 'collapsed card must not start an image read')
+    assert.doesNotMatch(textOf(collapsed), /正文|blob:/)
+
+    const expanded = renderRelay(h, 'conversation.chat.context.relay', props)
+    const [gallery] = galleryCalls(h)
+    assert.ok(gallery, 'expanded card renders the native gallery')
+    assert.equal(gallery.input.align, 'start', 'received images align with the sender side')
+    assert.deepEqual(gallery.input.images, [{ attachment: PNG }, { attachment: JPEG }], 'ordered durable refs, no bytes')
+    assert.equal(typeof gallery.input.loadImage, 'function')
+    assert.equal(typeof gallery.input.loadImage.peek, 'function', 'Core always exposes peekImageUrl beside imageUrl')
+    assert.equal(gallery.input.loadImage.peek(PNG), undefined, 'an empty Core cache peeks to undefined without a read')
+    assert.deepEqual(h.imageLoads, [], 'peek never starts a read')
+    // The loader is scoped to the card's own conversation and keyed by the durable reference only.
+    assert.equal(await gallery.input.loadImage(PNG), 'blob:png')
+    assert.deepEqual(h.imageLoads, [{ sessionId: 'session-recipient', attachmentId: PNG.attachmentId }])
+    assert.match(textOf(expanded), /正文/)
+    const [body] = findNodes(expanded, node => node.props.className === 'agent-msg-card-body')
+    const [frame] = findNodes(expanded, node => node.props['data-agent-msg-images'] !== undefined)
+    assert.ok(frame, 'gallery frame carries the stable preview selector')
+    assert.equal(String(frame.props['data-agent-msg-image-count']), '2')
+    // Inside the expanded body, the gallery seat precedes the text region, matching the input order.
+    const bodyChildren = findNodes(body.children, node => node === frame || node.props?.className === 'agent-msg-card-text')
+    assert.equal(bodyChildren[0], frame, 'images precede the relay text in input order')
+  } finally {
+    await h.restore()
+  }
+})
+
+test('收件画廊复用 Core 会话缓存，loader 带 peek，跳过重复读取', async () => {
+  const h = await harness('relay-images-cache', { currentChat: true, sessions: { 'session-sender': {} },
+    imageUrls: { [PNG.attachmentId]: 'blob:png' }, cachedImageUrls: { [PNG.attachmentId]: 'blob:png' } })
+  try {
+    h.client.apply(h.ctx)
+    renderRelay(h, 'conversation.chat.turn-trigger.relay', { sessionId: 'zr~b9e78f8e~session-recipient', waking: true,
+      message: { time: 1000, source: relaySource, content: [{ type: 'text', text: '触发正文' }, { type: 'image', attachment: PNG }] } })
+    const [gallery] = galleryCalls(h)
+    assert.equal(typeof gallery.input.loadImage.peek, 'function', 'Core exposes peekImageUrl, so the gallery can paint without a read')
+    assert.equal(gallery.input.loadImage.peek(PNG), 'blob:png', 'peek reads the card session\'s Core cache')
+    assert.deepEqual(h.imageLoads, [], 'peek never starts a read')
+  } finally {
+    await h.restore()
+  }
+})
+
+test('uiConversation 缺失时收件卡片保留正文并提示无法预览，不渲染画廊', async () => {
+  const h = await harness('relay-images-no-loader', { currentChat: true, sessions: { 'session-sender': {} } })
+  try {
+    h.client.apply(h.ctx)
+    const tree = renderRelay(h, 'conversation.chat.context.relay', { sessionId: 'session-recipient', waking: false,
+      message: { time: 1000, source: relaySource, content: [{ type: 'image', attachment: PNG }, { type: 'text', text: '正文' }] } })
+    assert.equal(galleryCalls(h).length, 0)
+    assert.match(textOf(tree), /正文/)
+    assert.match(textOf(tree), /当前 Harness 未提供图片预览/)
+  } finally {
+    await h.restore()
+  }
+})
+
+test('ui-attachment 未注册画廊 Factory 时收件卡片静默退化为纯文本', async () => {
+  const h = await harness('relay-images-no-factory', { currentChat: true, sessions: { 'session-sender': {} },
+    imageUrls: { [PNG.attachmentId]: 'blob:png' } })
+  try {
+    h.client.apply(h.ctx)
+    const tree = renderRelay(h, 'conversation.chat.context.relay', { sessionId: 'session-recipient', waking: false,
+      message: { time: 1000, source: relaySource, content: [{ type: 'image', attachment: PNG }, { type: 'text', text: '正文' }] } },
+    { missing: ['conversation.images.content'] })
+    assert.equal(galleryCalls(h).length, 1, 'the root Factory is still consulted')
+    assert.equal(findNodes(tree, node => node.props['data-agent-msg-images'] !== undefined).length, 0, 'no empty frame is left behind')
+    assert.doesNotMatch(textOf(tree), /factory:conversation|blob:/)
+    assert.match(textOf(tree), /正文/)
+  } finally {
+    await h.restore()
+  }
+})
+
+test('收件 image part 缺少 attachment、或 ref 无 attachmentId 时只在画廊层过滤，卡片与正文保留', async () => {
+  const h = await harness('relay-images-invalid', { currentChat: true, sessions: { 'session-sender': {} },
+    imageUrls: { [PNG.attachmentId]: 'blob:png' } })
+  try {
+    h.client.apply(h.ctx)
+    const message = { time: 1000, source: relaySource, content: [
+      { type: 'image', data: 'base64-bytes-must-not-be-read' }, { type: 'image', attachment: { mediaType: 'image/png' } },
+      { type: 'text', text: '正文' }, { type: 'image', attachment: null }, { type: 'image', attachment: PNG },
+    ] }
+    const index = h.registered.findIndex(entry => entry.name === 'conversation.chat.context.relay')
+    assert.equal(h.registered[index].select({ message }), relaySource, 'stale image parts must not disqualify the relay')
+    const tree = renderRelay(h, 'conversation.chat.context.relay', { sessionId: 'session-recipient', message, waking: false })
+    const [gallery] = galleryCalls(h)
+    assert.deepEqual(gallery.input.images, [{ attachment: PNG }], 'only durable references reach the gallery')
+    assert.doesNotMatch(JSON.stringify(gallery.input), /base64-bytes/)
+    assert.match(textOf(tree), /正文/, 'the valid text still renders')
+    assert.equal(findNodes(tree, node => node.props['data-agent-msg-images'] !== undefined).length, 1, 'the valid image still previews')
+
+    // A relay of images only has no text region, so it leaves no empty focusable body behind.
+    const imageOnly = { time: 1000, source: relaySource, content: [{ type: 'image', attachment: PNG }] }
+    const imageOnlyTree = renderRelay(h, 'conversation.chat.context.relay', { sessionId: 'session-recipient', message: imageOnly, waking: false })
+    assert.equal(findNodes(imageOnlyTree, node => node.props.className === 'agent-msg-card-text').length, 0)
+    assert.equal(findNodes(imageOnlyTree, node => node.props['data-agent-msg-images'] !== undefined).length, 1)
+    // Parts this card cannot render (files, unknown blocks) still defer to the native context row.
+    assert.equal(h.registered[index].select({ message: { ...message, content: [{ type: 'file', attachment: { name: 'a.txt' } }] } }), null)
+  } finally {
+    await h.restore()
+  }
+})
+
+test('卡片渲染期只经 ctx.get 可选读取 uiConversation，直接访问会让整行空白', async () => {
+  const h = await harness('relay-images-optional-service', { currentChat: true, sessions: { 'session-sender': {} },
+    imageUrls: { [PNG.attachmentId]: 'blob:png' }, cachedImageUrls: { [PNG.attachmentId]: 'blob:png' } })
+  try {
+    h.client.apply(h.ctx)
+    const message = { time: 1000, source: relaySource, content: [{ type: 'text', text: '正文' }, { type: 'image', attachment: PNG }] }
+    const props = { sessionId: 'session-recipient', message, waking: false }
+    // Both the collapsed row and the expanded row render without touching the undeclared service.
+    renderRelay(h, 'conversation.chat.context.relay', props, { expanded: false })
+    renderRelay(h, 'conversation.chat.context.relay', props)
+    const [{ input }] = galleryCalls(h)
+    assert.equal(typeof input.loadImage, 'function')
+    // The native MessageImage calls peek then load inside the expanded body; both stay on the resolved
+    // service reference and never re-read ctx.uiConversation.
+    assert.equal(input.loadImage.peek(PNG), 'blob:png')
+    assert.equal(await input.loadImage(PNG), 'blob:png')
+    assert.deepEqual(h.undeclared, [], 'no `ctx.uiConversation` read outside ctx.get')
+  } finally {
+    await h.restore()
+  }
+})
+
+test('发件卡片按 meta.imageRefs 顺序在展开后经 Chat 授权的 loadImage 渲染画廊', async () => {
+  const h = await harness('sent-images', { currentChat: true })
+  try {
+    h.client.apply(h.ctx)
+    const renderCard = h.components[h.registered.findIndex(entry => entry.key === 'send_agent_message')]
+    const loaded = []
+    const loadImage = async (attachment) => { loaded.push(attachment.attachmentId); return 'blob:' + attachment.attachmentId.slice(7, 9) }
+    const block = { args: { complete: () => true, text: key => ({ to: 'session-target', content: '原始正文' })[key] }, time: 1000,
+      meta: { messageId: 'message-123', to: 'session-target', imageRefs: [JPEG, PNG] } }
+    const render = (expanded, over = {}) => renderTree(renderCard({ sessionId: 'session-source', phase: 'result', block: { ...block, ...over },
+      loadImage, renderFactorySlot: factorySeat(h.factoryRenders), useDisclosure: () => ({ expanded }) }))
+
+    render(false)
+    assert.equal(galleryCalls(h).length, 0, 'collapsed card must not render the gallery')
+    assert.deepEqual(loaded, [])
+
+    const expanded = render(true)
+    const [gallery] = galleryCalls(h)
+    assert.ok(gallery)
+    assert.equal(gallery.input.align, 'end', 'sent images align with the sending side')
+    assert.deepEqual(gallery.input.images, [{ attachment: JPEG }, { attachment: PNG }], 'imageRefs stay in delivery order')
+    assert.equal(gallery.input.loadImage, loadImage, 'the Chat-owned Gateway loader is forwarded, never rebuilt')
+    assert.deepEqual(h.imageLoads, [], 'the sent card never calls uiConversation itself')
+    assert.match(textOf(expanded), /原始正文/)
+    assert.ok(findNodes(expanded, node => node.props['data-agent-msg-images'] !== undefined).length === 1)
+  } finally {
+    await h.restore()
+  }
+})
+
+test('发件卡片的图片选择参数不渲染画廊，失败态保留 imageRefs 也不预览', async () => {
+  const h = await harness('sent-images-args', { currentChat: true })
+  try {
+    h.client.apply(h.ctx)
+    const renderCard = h.components[h.registered.findIndex(entry => entry.key === 'send_agent_message')]
+    const renderFactorySlot = factorySeat(h.factoryRenders)
+    const args = { complete: () => true, text: key => ({ to: 'session-target', content: '正文',
+      images: [{ messageId: 'm1', imageIndex: 1 }] })[key] }
+    renderTree(renderCard({ sessionId: 'session-source', phase: 'preparing', block: { args, time: 1000 },
+      loadImage: async () => 'blob:x', renderFactorySlot, useDisclosure: () => ({ expanded: true }) }))
+    assert.equal(galleryCalls(h).length, 0, 'arg selections carry no bytes and must not be previewed')
+    const failed = renderTree(renderCard({ sessionId: 'session-source', phase: 'result', loadImage: async () => 'blob:x', renderFactorySlot,
+      block: { args, time: 1000, isError: true, content: [{ type: 'text', text: '目标会话已归档。' }],
+        meta: { messageId: 'message-123', to: 'session-target', imageRefs: [PNG] } }, useDisclosure: () => ({ expanded: true }) }))
+    assert.equal(galleryCalls(h).length, 0, 'a failed send offers no preview')
+    assert.match(textOf(failed), /发送消息失败.*目标会话已归档/)
   } finally {
     await h.restore()
   }

@@ -64,6 +64,7 @@ function setup({ agents: initialAgents = [], services = {}, config = {} } = {}) 
       get: (id) => agentMap.get(String(id)),
       list: () => [...agentMap.values()],
       resume: services.resumeAgent,
+      turnBoundaryOf: services.turnBoundaryOf,
     },
     tools: { register: (tool) => tools.set(tool.name, tool) },
     get(name) {
@@ -1144,4 +1145,221 @@ test('宿主只提供 readSession 时回退到旧接口', async () => {
   }, { agent: sender })
 
   assert.equal(result.entries[0].state, 'pending')
+})
+
+function imageRef(number, overrides = {}) {
+  return {
+    attachmentId: `sha256:${number.toString(16).padStart(64, '0')}`,
+    mediaType: 'image/png', bytes: 10, width: 4, height: 2,
+    ...overrides,
+  }
+}
+
+function imageEvent(id, seq, refs, source = { kind: 'user' }, surfaceOp = 'append') {
+  return {
+    type: 'user/message', seq, time: seq * 1000, surfaceOp,
+    data: { id, role: 'user', source, content: [
+      { type: 'text', text: 'Do not copy image captions into tool output' },
+      ...refs.map((attachment) => ({ type: 'image', attachment })),
+    ] },
+  }
+}
+
+function imageFixture({ own = [], inherited = [], turnStart = 4, readImage, limits = {}, assertImageBatch } = {}) {
+  const sender = liveAgent('session-source', 'source', makeSession({ own, inherited }))
+  const target = liveAgent('session-target')
+  target.model = { current: () => ({ provider: 'fixture', model: 'vision' }) }
+  const reads = []
+  const previews = []
+  const services = {
+    turnBoundaryOf: () => ({ openTurnStartSeq: turnStart }),
+    sessionQuery: { async observeSession(id) {
+      assert.equal(id, sender.id, 'picture lookup must use the calling session')
+      return {
+        header: { id }, inheritedEventCount: sender.session.inheritedEventCount,
+        events: sender.session.events,
+      }
+    } },
+    attachments: {
+      imageLimits: {
+        maxImagesPerMessage: 50, maxImageBytes: 100, maxMessageImageBytes: 500,
+        maxImagePixels: 100, maxImageDimension: 10, mediaTypes: ['image/png'], ...limits,
+      },
+      async readImage(ref, signal) {
+        reads.push(ref)
+        return readImage?.(ref, signal) ?? { ref, data: Buffer.from('private-test-bytes') }
+      },
+    },
+    llm: {
+      async assertImageBatch(provider, model, refs, signal) {
+        previews.push({ provider, model, refs })
+        return assertImageBatch?.(provider, model, refs, signal)
+      },
+    },
+  }
+  const { tools, agentMap } = setup({ agents: [sender, target], services })
+  return { sender, target, reads, previews, tools, agentMap, services }
+}
+
+function sendImages(fixture, images, options = {}, signal) {
+  return fixture.tools.get('send_agent_message').execute(
+    { to: fixture.target.id, images, ...options }, { agent: fixture.sender, signal },
+  )
+}
+
+const imageChoice = (messageId, imageIndex) => ({ messageId, imageIndex })
+
+for (const mode of ['followup', 'steer', 'inject']) {
+  test(`图片投递按用户的跨消息顺序入队（${mode}）`, async () => {
+    const first = imageRef(1, { name: 'sensitive-name.png' })
+    const second = imageRef(2)
+    const third = imageRef(3)
+    const fixture = imageFixture({ own: [imageEvent('old', 3, [first]), imageEvent('new', 5, [second, third])] })
+    fixture.target.status = 'running'
+    const images = [imageChoice('current-turn', 2), imageChoice('old', 1), imageChoice('new', 1)]
+    const args = mode === 'followup' ? { mode } : { mode, content: '正文' }
+    const result = await sendImages(fixture, images, args)
+    const [message] = mode === 'followup' ? fixture.target.inbox.nextTurn : fixture.target.inbox.nextStep
+    assert.equal(result.state, 'accepted')
+    assert.equal(result.mode, mode)
+    assert.equal(message.id, result.messageId)
+    assert.equal(message.source.kind, 'dsh-agent-message')
+    assert.equal(message.source.form, 'relay')
+    assert.equal(message.content[0].text, `<dsh-agent-message>{"senderSessionId":"session-source"}</dsh-agent-message>\n\n${args.content ?? ''}`)
+    assert.deepEqual(message.content.slice(1), [third, first, second].map((attachment) => ({ type: 'image', attachment })))
+    assert.deepEqual(fixture.reads, [third, first, second])
+    assert.deepEqual(fixture.previews, [{ provider: 'fixture', model: 'vision', refs: [third, first, second] }])
+    assert.deepEqual(result.imageRefs.map((ref) => ref.attachmentId), [third, first, second].map((ref) => ref.attachmentId))
+    const serialized = JSON.stringify(result)
+    assert.doesNotMatch(serialized, /private-test-bytes|sensitive-name\.png|Do not copy/)
+    assert.doesNotMatch(fixture.tools.get('send_agent_message').output.render({}, result)[0].text, /sha256:/)
+  })
+}
+
+test('图片数 20 可入队，21 在读取附件之前拒绝', async () => {
+  const refs = Array.from({ length: 21 }, (_, index) => imageRef(index + 1))
+  const images = refs.map((_, index) => imageChoice('current-turn', index + 1))
+  const fixture = imageFixture({ own: [imageEvent('first', 5, refs.slice(0, 10)), imageEvent('second', 7, refs.slice(10))] })
+  await assert.rejects(sendImages(fixture, images), /最多可转发 20/)
+  assert.equal(fixture.reads.length, 0)
+  const result = await sendImages(fixture, images.slice(0, 20))
+  assert.equal(result.imageRefs.length, 20)
+  assert.equal(fixture.target.inbox.nextTurn.length, 1)
+})
+
+test('图片列表区分本轮与历史，用固定顺序分页并排除非自有来源', async () => {
+  const refs = [imageRef(1)]
+  const own = Array.from({ length: 22 }, (_, index) => imageEvent(`message-${index}`, index + 3, refs))
+  own.push(imageEvent('generated', 25, refs, { kind: 'dsh-agent-message', form: 'relay' }))
+  own.push(imageEvent('replacement', 26, refs, { kind: 'user' }, { op: 'replace' }))
+  const inherited = [imageEvent('inherited', 2, refs)]
+  const { sender, tools } = imageFixture({ own, inherited, turnStart: 2 })
+  const list = (args) => tools.get('list_agent_message_images').execute(args, { agent: sender })
+  const page = await list({})
+  assert.equal(page.turnStartSeq, 2)
+  assert.equal(page.messages.length, 20)
+  assert.equal(page.messages[0].images[0].currentTurnIndex, 22)
+  assert.equal(page.messages.at(-1).images[0].currentTurnIndex, 3)
+  const tail = await list({ beforeSeq: page.nextBeforeSeq })
+  assert.deepEqual(tail.messages.map((message) => message.images[0].currentTurnIndex), [2, 1])
+  assert.equal(tail.nextBeforeSeq, undefined)
+  const history = await list({ scope: 'history' })
+  assert.equal(history.messages[0].images[0].currentTurnIndex, undefined)
+  assert.doesNotMatch(JSON.stringify(history), /sha256:|inherited|generated|replacement|Do not copy/)
+
+  const idle = imageFixture({ own, turnStart: null })
+  const empty = await idle.tools.get('list_agent_message_images').execute({}, { agent: idle.sender })
+  assert.deepEqual(empty, { scope: 'current-turn', turnStartSeq: null, messages: [] })
+  await assert.rejects(sendImages(idle, [imageChoice('current-turn', 1)]), /当前没有执行中的轮次/)
+})
+
+test('来源无归属、不合法选择、缺图或存储完整性失败均不入队', async () => {
+  const valid = imageRef(1)
+  const missing = imageRef(2)
+  const own = [imageEvent('valid', 5, [valid, missing]), imageEvent('relay', 6, [valid], { kind: 'dsh-agent-message' })]
+  const inherited = [imageEvent('other', 3, [valid])]
+  const fixture = imageFixture({ own, inherited, readImage: async (ref) => {
+    if (ref === missing) throw Object.assign(new Error('secret storage path'), { code: 'ATTACHMENT_NOT_FOUND' })
+  } })
+  await assert.rejects(sendImages(fixture, [imageChoice('valid', 1)], { to: 'zr~01234567~session-target' }), /同一 DSH Host/)
+  for (const messageId of ['other', 'relay', valid.attachmentId, 'https://example.org/image.png', '/tmp/private.png']) {
+    await assert.rejects(sendImages(fixture, [imageChoice(messageId, 1)]), /自有的已提交用户图片消息/)
+  }
+  await assert.rejects(sendImages(fixture, [imageChoice('valid', 3)]), /序号超出/)
+  await assert.rejects(sendImages(fixture, [valid.attachmentId]), /must be an object/)
+  await assert.rejects(sendImages(fixture, [{ ...imageChoice('valid', 1), attachment: valid }]), /invalid arguments/)
+  const invalidCut = imageFixture({ own })
+  invalidCut.services.sessionQuery.observeSession = async () => ({ header: { id: invalidCut.sender.id }, events: own })
+  await assert.rejects(sendImages(invalidCut, [imageChoice('valid', 1)]), /无法验证用户消息的会话归属/)
+  assert.equal(invalidCut.reads.length, 0)
+  assert.equal(invalidCut.target.inbox.nextTurn.length, 0)
+
+  const missingReply = await sendImages(fixture, [imageChoice('valid', 1), imageChoice('valid', 2)]).catch((error) => error.message)
+  assert.match(missingReply, /第 2 张图片.*找不到图片/)
+  assert.doesNotMatch(missingReply, /secret storage path/)
+  assert.deepEqual(fixture.reads, [valid, missing])
+  assert.equal(fixture.target.inbox.nextTurn.length, 0)
+  assert.equal(fixture.previews.length, 0)
+})
+
+test('部署图片数、单图大小、总大小和尺寸在读取前检查', async () => {
+  const own = [imageEvent('m', 5, [imageRef(1), imageRef(2)])]
+  const choices = [imageChoice('m', 1), imageChoice('m', 2)]
+  for (const [overrides, matcher] of [
+    [{ maxImagesPerMessage: 1 }, /当前 Host 每条消息最多允许 1 张/],
+    [{ maxImageBytes: 9 }, /单图上限 9 字节/],
+    [{ maxMessageImageBytes: 19 }, /图片总大小 20 字节.*19 字节/],
+    [{ maxImagePixels: 7 }, /尺寸或像素上限/],
+    [{ mediaTypes: ['image/jpeg'] }, /格式不在当前 Host 允许范围内/],
+  ]) {
+    const fixture = imageFixture({ own, limits: overrides })
+    await assert.rejects(sendImages(fixture, choices), matcher)
+    assert.equal(fixture.reads.length, 0)
+    assert.equal(fixture.target.inbox.nextTurn.length, 0)
+  }
+})
+
+test('已知目标模型限制、无法预检和排队前模型切换都拒绝整条消息', async () => {
+  const own = [imageEvent('m', 5, [imageRef(1)])]
+  const choices = [imageChoice('m', 1)]
+  const cases = [
+    ['IMAGE_BATCH_UNSUPPORTED', 'model selection details', /目标模型不支持图片输入/],
+    ['IMAGE_BATCH_LIMIT_EXCEEDED', '2 images exceed limit 1', /请求限制.*2 images exceed limit 1/],
+    ['UNKNOWN', 'secret provider metadata', /^无法确认目标模型能接收这批图片$/],
+  ]
+  for (const [code, detail, matcher] of cases) {
+    const fixture = imageFixture({ own, assertImageBatch() { throw Object.assign(new Error(detail), { code }) } })
+    await assert.rejects(sendImages(fixture, choices), { message: matcher })
+    assert.equal(fixture.target.inbox.nextTurn.length, 0)
+  }
+  const older = imageFixture({ own })
+  older.services.llm = undefined
+  await assert.rejects(sendImages(older, choices), /请升级 Harness/)
+  assert.equal(older.target.inbox.nextTurn.length, 0)
+  assert.equal((await sendImages(older, [], { content: '旧 Host 仍支持纯文本' })).state, 'accepted')
+  const switched = imageFixture({ own, assertImageBatch() {
+    switched.target.model.current = () => ({ provider: 'fixture', model: 'switched' })
+  } })
+  await assert.rejects(sendImages(switched, choices), /目标模型.*发生变化/)
+  assert.equal(switched.target.inbox.nextTurn.length, 0)
+})
+
+test('冷会话恢复后以实际当前模型做图片预检', async () => {
+  const { sender, target, services } = imageFixture({ own: [imageEvent('m', 5, [imageRef(1)])] })
+  const { tools, agentMap } = setup({ agents: [sender], services: {
+    ...services,
+    sessionQuery: { observeSession: async (id) => id === sender.id
+      ? services.sessionQuery.observeSession(id)
+      : { header: { id: target.id }, events: [] } },
+    resumeAgent: async () => {
+      agentMap.set(target.id, target)
+      return { agent: target }
+    },
+    llm: { async assertImageBatch(provider, model) { assert.equal(provider, 'fixture'); assert.equal(model, 'vision') } },
+  } })
+  const result = await tools.get('send_agent_message').execute(
+    { to: target.id, images: [imageChoice('m', 1)] }, { agent: sender },
+  )
+  assert.equal(result.state, 'accepted')
+  assert.equal(target.inbox.nextTurn[0].content[1].type, 'image')
 })

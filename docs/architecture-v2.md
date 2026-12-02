@@ -288,11 +288,17 @@ Relay 本身既不要求回复，也不禁止回复。是否回传只由消息�
 
 它不能报告“已读”“已回复”或“已完成”。内存 Map 只能作为有界缓存，不能成为跨重启的稳定对象。
 
+### 10.1 图片来源与批次准入
+
+`list_agent_message_images` 通过 `sessionQuery.observeSession()` 读取调用方会话，按 `inheritedEventCount` 排除继承段，只列出已提交的原生用户 `user/message` 图片。它按消息分页，返回消息 ID 和图片序号。本轮范围使用 `agents.turnBoundaryOf()` 获取当前 turn 起点。继承记录、草稿、排队但尚未消费的提交、工具结果和其他 Agent 发来的 relay 都不参与选图。转发授权来自用户对图片和目标的明确要求，工具调用只表达已授权的选择。
+
+`send_agent_message` 按 `images` 的顺序从源消息解析存储引用。Host 检查数量、每张图的大小与格式、整批大小，并通过 `attachments.readImage()` 逐张确认存储完整性。实际目标模型通过 `LlmRuntime.assertImageBatch()` 检查已知能力和路由预算，随后在调用目标 Inbox 之前复核模型和运行状态。整批检查完成后才发送同一个原生 relay，其中每张图保留原 `ImageBlock` 引用和指定顺序。首版适用于两个独立 Session 共用同一个 DSH Host attachment store 的部署。
+
 ## 11. Client UI 兼容边界
 
 兼容的 Core 通过 `conversation.chat.turn-trigger.relay` 与 `conversation.chat.context.relay` 提供结构化收件数据，通过 `tool.call.toolview` 按工具名分派发件记录。Core 负责时间线顺序和分组。插件根据持久化的 `source.senderSessionId` 或工具目标 Session ID 导航，通过会话列表解析当前显示标题。正文中的模型寻址协议头仅在展示时隐藏。
 
-发件成功的呈现元数据包含 `tool: 'send_agent_message'`。当历史窗口只加载到结果时，Core 可用该标记和成功结果的结构识别发件记录。没有调用头或可识别元数据的旧记录沿用通用工具呈现。投递成功只表示目标收件箱已接纳。
+发件成功的呈现元数据包含 `tool: 'send_agent_message'`。图文或纯图的发件记录还保存按顺序排列的 `imageRefs`，其中只有预览所需的存储引用。展开卡片时，发件从发送方会话加载，收件从接收方会话的原生 `ImageBlock` 加载。两者复用 Web 原生附件画廊及会话授权 loader，工具结果和投递日志不复制图片字节。当历史窗口只加载到结果时，Core 可用工具标记和成功结果的结构识别发件记录。没有调用头或可识别元数据的旧记录沿用通用工具呈现。投递成功只表示目标收件箱已接纳。
 
 旧版 Core 未声明收件 slots 时，插件沿用原生 context 和 turn-trigger 行的 `MutationObserver` 兼容层，在展开后补充可跳转的发送方。观察器只处理新增或移除的局部子树，标题变化只刷新已登记的旧版链接。收发卡片和兼容层均只参与界面呈现。
 

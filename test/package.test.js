@@ -10,6 +10,7 @@ const expectedFiles = [
   'docs/assets/message-header-navigation.jpg',
   'lib/client.js',
   'lib/index.js',
+  'lib/relay-images.js',
   'package.json',
 ]
 

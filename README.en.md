@@ -10,7 +10,7 @@ English | [中文](./README.md)
 
 ## What is this
 
-In DeepSeek Harness, a single process hosts multiple Agent sessions at once. This plugin equips each session with three tools so they can "message" each other:
+In DeepSeek Harness, a single process hosts multiple Agent sessions at once. This plugin equips independent sessions with tools to find peers, send messages, select images, and look up receipts.
 
 - Before sending, first **list every sendable independent session** (non-archived, excluding actual subagents, including offline sessions that have not been reopened), and find the target by its title;
 - Once found, **deliver the message to the target session** — ordinary messages always enter a new independent turn; if the target is offline (not loaded since the last process restart), the plugin resumes it through Harness's public API, delivers the message, and keeps the handle loaded for later communication until plugin teardown;
@@ -23,7 +23,8 @@ Typical scenarios: an orchestrator Agent dispatching work to a developer Agent, 
 | Capability | Description |
 |---|---|
 | `list_peer_agents` | List all **sendable independent sessions**: non-archived, excluding actual subagents while retaining ordinary forks; returns id, title, working directory, and runtime status |
-| `send_agent_message` | Send a message to a session id; defaults to `steer` for running targets and `followup` for idle or offline targets. Callers can also specify a mode |
+| `send_agent_message` | Send text, images, or both to a session ID. Defaults to `steer` for running targets and `followup` for idle or offline targets. Callers can also specify a mode |
+| `list_agent_message_images` | Find submitted user images owned by the current session by turn position or exact message ID, including older messages |
 | `check_delivery` | Query receipts for messages sent by this session (pending/claimed/discarded/unknown). A successful send first returns accepted. A failure before acceptance is a tool error. Explicit message ids remain queryable after restart |
 | Native Harness `@` session reference | Reuse Harness's structured Session Reference directly. The current Agent receives the stable Session ID plus a bounded, read-only snapshot marked as untrusted. Referencing alone does not send a message or wake the target |
 | Message history in chat | On compatible Harness builds, incoming rows identify the sender while collapsed and outgoing `send_agent_message` rows stay visible in the timeline when tool groups are collapsed. Select a session name to open it or expand a row to read the message, copy its receipt ID, or see the failure reason |
@@ -75,7 +76,7 @@ The Agent will run this command via bash; once installed it auto-mounts and is i
 
 ### What happens automatically after install
 
-The plugin ships a `cordis.patch.yml` (pointed to by `dsh.bundle.patch` in `package.json`) that mounts itself into the host composition on install — so you do **not** need to manually edit presets or `cordis.patch.yml`. All sessions automatically gain `list_peer_agents`, `send_agent_message` and `check_delivery`.
+The plugin ships a `cordis.patch.yml` (pointed to by `dsh.bundle.patch` in `package.json`) that mounts itself into the host composition on install — so you do **not** need to manually edit presets or `cordis.patch.yml`. Independent sessions can use `list_peer_agents`, `send_agent_message`, `list_agent_message_images`, and `check_delivery`.
 
 ## Usage
 
@@ -85,6 +86,16 @@ The plugin ships a `cordis.patch.yml` (pointed to by `dsh.bundle.patch` in `pack
 4. You can still ask the Agent to call `list_peer_agents` and send directly with a full session id;
 5. Session B receives a native `UserMessage` with a typed relay source and a minimal Host-generated header for reply addressing. The Client displays the sender's name on the message row and the body when expanded.
 6. (Supervision) Say "check the status of my messages to `<session id>`" — it calls `check_delivery`.
+
+### Forward user images
+
+Attach images to your message and ask the Agent to “send the second image from this turn to @target and add ‘look at the upper right’”. You can also ask it to find images from earlier user messages with `list_agent_message_images` and forward them in the order you specify.
+
+- `list_agent_message_images` defaults to the running turn and includes a `currentTurnIndex` for each image. Use `scope: "history"` for older messages. Pass `nextBeforeSeq` as `beforeSeq` to fetch the next page.
+- `send_agent_message` takes an ordered `images` array. Each entry includes a `messageId` and a one-based `imageIndex`. Use `messageId: "current-turn"` with `currentTurnIndex`, or use the exact source message ID with the image position within that message. Add `content` for a caption or omit it to send only images.
+- The two independent sessions must run on the same DSH host and share its attachment store. A message can contain up to 20 images, subject to host limits on count, size and format and the target model's known request limits. A failed check rejects the entire message before enqueue. Use submitted images owned by the current session that the user authorized for the selected target.
+- Image delivery requires a Core build exposing `LlmRuntime.assertImageBatch`. Image previews also require the native Web attachment gallery. Older hosts still support text. Expand the incoming or outgoing card to load its image previews on supported Web builds.
+- `accepted` means the inbox accepted the message. Preflight covers the selected model and image batch at delivery. If the target changes models or Core offloads images because the full history exceeds a request budget, a later request may contain fewer images and placeholder text. Expand the card to view the original delivery.
 
 ## How it works
 
@@ -136,15 +147,17 @@ node scripts/verify-0.2.mjs          # real host: temp-profile install + --dump-
 node scripts/verify-0.2.mjs --with-headless   # additionally runs one real session to prove the tools are registered
 node scripts/verify-0.2-web.mjs      # real host: boot a temp Web profile and verify the client asset
 pnpm run test:web-smoke
+DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs
+DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs --history-pressure
 pnpm peers check
 ```
 
-`pnpm test` covers the Host/Client contracts and source-level boundaries. Both `verify-0.2` scripts use the bundled `dsh` CLI with temporary `dsh-msg-*` profiles. Set `DSH_HOME` to use a separate test directory. `--with-headless` spends one model call. `test:web-smoke` requires `dsh` on PATH and a configured Web Profile. See the [architecture validation record](./docs/architecture-v2.md#14-验证记录) for real interaction coverage.
+`pnpm test` covers the Host/Client contracts and source-level boundaries. Both `verify-0.2` scripts use the bundled `dsh` CLI with temporary `dsh-msg-*` profiles. Set `DSH_HOME` to use a separate test directory. `--with-headless` spends one model call. `test:web-smoke` requires `dsh` on PATH and a configured Web Profile. `verify-image-relay.mjs` uses a built Core with image preflight, Playwright Chromium, a temporary profile, synthetic images, and a loopback model endpoint. The history-pressure case also checks the Core offload event and resulting model-side placeholders. See the [architecture validation record](./docs/architecture-v2.md#14-验证记录) for real interaction coverage.
 
 ## Limitations
 
 - The target session must be **non-archived** and present in local persistence. Delivery is also rejected if an offline target is archived while being looked up or resumed.
-- The message body cannot be empty or contain only whitespace.
+- A message must contain non-whitespace text or at least one image.
 - These tools are only for communication between independent sessions; actual subagents are neither listed as targets nor allowed to call them.
 - One Session pair, regardless of direction, may receive at most 10 deliveries in a rolling 60-second window. The 11th is rejected before the target Inbox is changed. This window belongs to the current Harness process and resets on restart.
 - Automatically resuming an offline session uses the **default model** (it does not inherit a model manually selected earlier in that session); if resume fails, the message is not written to the target Inbox.

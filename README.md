@@ -10,7 +10,7 @@
 
 ## 这是什么
 
-在 DeepSeek Harness 里，一个进程会同时挂着多个 Agent 会话。本插件给每个会话装上三个工具，让它们能互相"发消息"：
+在 DeepSeek Harness 里，一个进程会同时挂着多个 Agent 会话。本插件提供会话查找、投递、选图和回执工具，让它们能互相发消息：
 
 - 发消息前，先**列出所有可发送的独立会话**（未归档、排除真实子代理，含离线未打开的），按标题找到目标；
 - 找到后，**把消息投递到目标会话**——普通消息统一进入独立的新 turn；目标离线（进程重启后还没打开）时，插件通过 Harness 公开接口恢复会话、投递，并保持加载供后续通信，插件卸载时再释放 handle；
@@ -23,7 +23,8 @@
 | 能力 | 说明 |
 |---|---|
 | `list_peer_agents` | 列出所有**可发送**的独立会话：未归档、排除真实子代理；普通 fork 保留。返回 id、标题、工作目录和运行状态 |
-| `send_agent_message` | 给指定会话 ID 发消息；默认对运行中的会话用 `steer`，对空闲或离线的会话用 `followup`。也可显式指定模式 |
+| `send_agent_message` | 向指定会话发送文字、图片或图文。默认对运行中的会话用 `steer`，对空闲或离线的会话用 `followup`。也可显式指定模式 |
+| `list_agent_message_images` | 列出当前会话自有的已提交用户图片，提供本轮序号和精确消息 ID，支持查询历史 |
 | `check_delivery` | 按需查询本会话发出的消息回执（pending/claimed/discarded/unknown）；发送成功时先返回 accepted，接纳前失败由工具错误表示；指定消息 ID 时支持重启后恢复查询 |
 | Harness 原生 `@` 会话引用 | 直接复用 Harness 的结构化 Session Reference；选择后当前 Agent 获得稳定 Session ID 和一份有界、只读、标记为不可信的会话快照。引用本身不会发送消息或唤醒目标 |
 | 对话中的收发记录 | 配套的 Harness 版本会在折叠的收件行显示「<会话名> 发来消息」，并将 `send_agent_message` 发件记录独立显示在时间线上。点击彩色会话名可打开对应会话，展开可查看正文、复制回执 ID 或查看失败原因 |
@@ -76,7 +77,7 @@ Agent 会用 bash 执行这条命令，装完自动挂载、所有会话立即�
 
 ### 装完自动发生了什么
 
-插件自带 `cordis.patch.yml`（由 `package.json` 的 `dsh.bundle.patch` 指向），安装后自动把自己挂进宿主组合——所以你**不需要**手动改 preset、改 `cordis.patch.yml`。所有会话自动获得 `list_peer_agents`、`send_agent_message` 和 `check_delivery`。
+插件自带 `cordis.patch.yml`（由 `package.json` 的 `dsh.bundle.patch` 指向），安装后自动把自己挂进宿主组合——所以你**不需要**手动改 preset、改 `cordis.patch.yml`。独立会话可使用 `list_peer_agents`、`send_agent_message`、`list_agent_message_images` 和 `check_delivery`。
 
 ## 使用
 
@@ -86,6 +87,16 @@ Agent 会用 bash 执行这条命令，装完自动挂载、所有会话立即�
 4. 也可以让 Agent 调 `list_peer_agents`，再用完整会话 ID 直接发送；
 5. 会话 B 收到带 typed relay source 的原生 `UserMessage`，正文首行包含用于回复寻址的来源协议。Client 在消息卡片上显示发送方会话名，展开后显示正文。
 6. （监督场景）说「查一下我发给 `<会话ID>` 的消息状态」——它会调 `check_delivery`。
+
+### 转发用户图片
+
+在一条带图片的消息里，可以直接说“把本轮第 2 张图发给 @目标会话，再附一句‘请看右上角’”。也可以请 Agent 先用 `list_agent_message_images` 找到之前提交的用户消息，再按你指定的顺序转发。
+
+- `list_agent_message_images` 默认返回本轮图片和 `currentTurnIndex`。设 `scope: "history"` 可查看更早的消息。返回 `nextBeforeSeq` 时，将它用作下一页的 `beforeSeq`。
+- `send_agent_message` 的 `images` 接收有序列表。每项包含 `messageId` 和从 1 开始的 `imageIndex`。用 `messageId: "current-turn"` 选择时，`imageIndex` 填本轮的 `currentTurnIndex`。用来源消息的完整 ID 时，序号按那条消息中的图片计算。用 `content` 附上文字，纯图消息可以省略 `content`。
+- 两个独立会话须位于同一 DSH Host 并共用 attachment store。每条最多 20 张，同时适用 Host 数量、大小、格式和目标模型的已知请求限制。一张校验失败，整条消息都不会入队。只可转发当前会话自有的已提交用户图片，且须获得用户对这些图片和目标会话的转发授权。
+- 图片转发需要提供 `LlmRuntime.assertImageBatch` 的 Core 版本。Web 预览还需要原生附件画廊。旧 Host 仍支持纯文本。使用支持预览的 Web 版本时，展开收发件卡片即可加载图片。
+- `accepted` 表示收件箱已接纳。模型预检按投递时的目标模型及这批图片执行。如果目标切换模型，或 Core 因整段历史触及请求预算而卸载图片，后续模型请求可能只收到部分图片和占位文字。卡片仍可展开查看原始投递内容。
 
 ## 原理
 
@@ -137,15 +148,17 @@ node scripts/verify-0.2.mjs          # 真机：临时 profile 安装 + --dump-c
 node scripts/verify-0.2.mjs --with-headless   # 追加一次真实会话，验证工具注册可用
 node scripts/verify-0.2-web.mjs      # 真机：临时 Web profile 启动 + Client 资源校验
 pnpm run test:web-smoke
+DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs
+DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs --history-pressure
 pnpm peers check
 ```
 
-`pnpm test` 覆盖 Host/Client 合同与源码边界。两个 `verify-0.2` 脚本都使用本机捆绑的 `dsh` CLI 和临时 profile（`dsh-msg-*`），可以通过 `DSH_HOME` 指定独立的测试目录。`--with-headless` 会消耗一次模型调用。`test:web-smoke` 需要本机 `dsh` 已在 PATH 且配置 Web Profile。真实交互验收记录见 [`docs/architecture-v2.md`](./docs/architecture-v2.md#14-验证记录)。
+`pnpm test` 覆盖 Host/Client 合同与源码边界。两个 `verify-0.2` 脚本都使用本机捆绑的 `dsh` CLI 和临时 profile（`dsh-msg-*`），可以通过 `DSH_HOME` 指定独立的测试目录。`--with-headless` 会消耗一次模型调用。`test:web-smoke` 需要本机 `dsh` 已在 PATH 且配置 Web Profile。`verify-image-relay.mjs` 需要已构建且含图片预检接口的 Core，以及 Playwright Chromium。它使用临时 profile、无业务内容的测试图片和仅监听回环地址的测试模型。历史压力用例还验证 Core 的卸载事件和模型收到的占位文字。真实交互验收记录见 [`docs/architecture-v2.md`](./docs/architecture-v2.md#14-验证记录)。
 
 ## 限制
 
 - 目标会话必须**未归档**且存在于本机持久化里。离线目标在查询或恢复期间被归档时，投递也会被拒绝。
-- 消息正文不能为空或只有空白字符。
+- 每条消息要包含非空白正文或至少一张图片。
 - 工具只用于独立 Session 之间通信；真实子代理既不会出现在目标列表中，也不能作为调用方使用这些工具。
 - 同一对 Session（不分发送方向）在滚动 60 秒内最多投递 10 条消息；第 11 条会在写入目标 Inbox 前被拒绝。该窗口只属于当前 Harness 进程，重启后清空。
 - 自动恢复离线会话时会使用**默认模型**（不继承它上次手动切换的模型选择）；恢复失败时消息不会被写入目标 Inbox。

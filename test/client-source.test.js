@@ -123,3 +123,26 @@ test('移除 DOM 子树时只查询其中的插件节点，不遍历全部已跟
   assert.match(cleanup, /querySelectorAll\(senderSelector\)/)
   assert.doesNotMatch(cleanup, /sessionLinks\.forEach/)
 })
+
+test('图片预览复用 Core 原生画廊与会话作用域 loader，不读 bytes、不建平行缓存', () => {
+  // The root-scoped official gallery (ui-attachment), rendered through the framework Factory seat.
+  assert.match(source, /renderFactorySlot\("conversation\.images\.content"/)
+  assert.doesNotMatch(source, /registerFactory|ImageGallery|<img/)
+  // uiConversation is optional and is only read through ctx.get inside the expanded body. A direct
+  // `ctx.uiConversation` read throws in cordis (vendor/cordis/src/reflect.ts:152) and blanks the row.
+  const loader = source.slice(source.indexOf('function conversationLoader'), source.indexOf('function ImagePreview'))
+  assert.match(loader, /ctx\.get\?\.\("uiConversation"\)/)
+  assert.match(loader, /imageUrl\(sessionId, attachment\)/)
+  assert.match(loader, /peekImageUrl\(sessionId, attachment\)/)
+  assert.doesNotMatch(source, /ctx\.uiConversation\b/)
+  const relayCard = source.slice(source.indexOf('function RelayCard'), source.indexOf('function MessageReceipt'))
+  assert.doesNotMatch(relayCard, /conversationLoader\(/, 'the row render must not resolve the loader; the expanded body does')
+  assert.doesNotMatch(source, /readAttachment|session\/attachment|createObjectURL|localStorage/)
+  // The sent card forwards the Chat-owned Gateway loader from its toolview owner instead of rebuilding it.
+  const sent = source.slice(source.indexOf('function SentCard'), source.indexOf('function TechnicalDetails'))
+  assert.match(sent, /loadImage\b/)
+  assert.doesNotMatch(sent, /uiConversation|conversationLoader/)
+  // Only durable refs reach the gallery; relay selection args and inline bytes never do.
+  assert.match(source, /type === "image" && typeof part\.attachment\?\.attachmentId === "string"/)
+  assert.doesNotMatch(source, /\.data\b.*base64/)
+})
