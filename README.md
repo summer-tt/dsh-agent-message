@@ -161,7 +161,7 @@ pnpm peers check
 
 ## 跨 Host 创建和投递
 
-两端安装含会话 RPC 的 Zen Remote 与本插件，并把 Zen Remote 加入同一 peer 网络。接收端按已认证 peer 的完整公钥指纹授权。每个投递方向单独配置，配置接收权限后仍需发起会话获得用户授权。以下是目标 profile 的 `cordis.patch.yml` 示例。将示例 ID 和指纹替换为实际值。
+两端安装含会话 RPC 的 Zen Remote 与本插件，并把 Zen Remote 加入同一 peer 网络。在接收端运行 `dsh-zen-remote peer status --profile web --json`，读取已连接对端的 `nodeId` 和 `peerFingerprint`。每个投递方向单独配置，发起会话仍需获得用户授权。以下是接收端 profile 的 `cordis.patch.yml` 示例。将示例 ID 和指纹替换为实际值。
 
 ```yaml
 - id: dsh-agent-message
