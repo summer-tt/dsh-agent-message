@@ -2,7 +2,7 @@
 
 [English](./README.en.md) | 中文
 
-> DeepSeek Harness 的**跨会话 Agent 通信**插件：让运行在同一个进程里的不同 Agent 会话，像发消息一样互相收发信息。
+> 让 DeepSeek Harness 中的独立 Agent 会话互发消息。在已配置授权的 Zen peer 之间，也可以创建远端会话并互发文本。
 
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
 
@@ -159,15 +159,37 @@ pnpm peers check
 
 `pnpm test` 覆盖 Host/Client 合同与源码边界。两个 `verify-0.2` 脚本都使用本机捆绑的 `dsh` CLI 和临时 profile（`dsh-msg-*`），可以通过 `DSH_HOME` 指定独立的测试目录。`--with-headless` 会消耗一次模型调用。`test:web-smoke` 需要本机 `dsh` 已在 PATH 且配置 Web Profile。`verify-image-relay.mjs` 需要已构建且含图片预检接口的 Core，以及 Playwright Chromium。它使用临时 profile、无业务内容的测试图片和仅监听回环地址的测试模型。历史压力用例还验证 Core 的卸载事件和模型收到的占位文字。真实交互验收记录见 [`docs/architecture-v2.md`](./docs/architecture-v2.md#14-验证记录)。
 
+## 跨 Host 创建和投递
+
+两端安装含会话 RPC 的 Zen Remote 与本插件，并把 Zen Remote 加入同一 peer 网络。接收端按已认证 peer 的完整公钥指纹授权。每个投递方向单独配置，配置接收权限后仍需发起会话获得用户授权。以下是目标 profile 的 `cordis.patch.yml` 示例。将示例 ID 和指纹替换为实际值。
+
+```yaml
+- id: dsh-agent-message
+  config:
+    crossHostGrants:
+      - nodeId: "01234567"
+        fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        createWorkspaceIds: ["target-workspace"]
+        createPresets: ["standard"]
+        sendSessionIds: ["target-session"]
+        sendWorkspaceIds: []
+        allowResume: false
+```
+
+- 用 `list_session_hosts` 查可用 peer，再用 `list_session_targets` 查目标允许的工作区、preset 和会话。向指定会话投递优先使用 `sendSessionIds`。`sendWorkspaceIds` 会授权该工作区内的普通未归档会话。两项都留空时拒绝投递。`allowResume` 默认关闭。
+- `create_session` 可在当前 Host 或指定 peer 的工作区创建独立会话并发送首条文本任务。`send_agent_message` 继续接受本地 Session ID，也接受 `zr~<peerNodeId>~<sessionId>` 并以 `followup` 投递文本。回复使用 relay 提供的 `senderSessionId`。
+- 创建和远端投递超时后，使用同一个 `requestId` 和同一组参数重试。`check_delivery` 查询远端回执时需要 `messageId`。已入箱和已认领均不能证明任务已完成。目标 Host 不可达时工具会报错，可以在链路恢复后用原 ID 重试。
+- 创建及投递的授权无需共享会话历史。若要让另一台机器在 Zen Remote 会话列表里看到这个会话，使用 Zen Remote 的单会话分享功能。
+
 ## 限制
 
-- 目标会话必须**未归档**且存在于本机持久化里。离线目标在查询或恢复期间被归档时，投递也会被拒绝。
+- 目标会话必须**未归档**且存在于目标 Host 的持久存储。离线目标在查询或恢复期间被归档时，投递也会被拒绝。
 - 每条消息要包含非空白正文或至少一张图片。
 - 工具只用于独立 Session 之间通信；真实子代理既不会出现在目标列表中，也不能作为调用方使用这些工具。
 - 同一对 Session（不分发送方向）在滚动 60 秒内最多投递 10 条消息；第 11 条会在写入目标 Inbox 前被拒绝。该窗口只属于当前 Harness 进程，重启后清空。
 - 自动恢复离线会话时会使用**默认模型**（不继承它上次手动切换的模型选择）；恢复失败时消息不会被写入目标 Inbox。
 - 不指定 `messageId` 时，从本进程最近 1000 条发送记录（FIFO 淘汰）中筛出当前会话发给目标的消息。重启后凭已知 `messageId` 查询持久回执状态。`sentAt` 和 `mode` 来自本进程内记账。
-- 跨进程/跨机器通信不在本插件范围内。
+- 跨 Host 首版支持文本 `followup`，持久回执以目标会话的 Inbox 日志为准。会话恢复后若仍有旧的待认领消息，重试只确认回执，待目标 Agent 后续运行时认领。
 
 ## License
 

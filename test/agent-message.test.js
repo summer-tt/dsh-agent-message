@@ -114,6 +114,38 @@ test('插件不注册全局提示，发送语义只存在于工具合同', () =>
   assert.deepEqual(inject, ['agents', 'tools', 'sessionQuery'])
 })
 
+test('远端工具用调用会话身份发送，丢失回执时保留原请求 ID', async () => {
+  const agent = liveAgent('session-sender')
+  const calls = []
+  const peerNodeId = 'aabbccdd'
+  const to = `zr~${peerNodeId}~session-target`
+  const { tools } = setup({ agents: [agent], services: { zenRemote: { agentSessions: {
+    async invoke(nodeId, operation, payload) {
+      calls.push({ nodeId, operation, payload })
+      if (calls.length === 1) throw Object.assign(new Error('lost ACK'), { code: 'peer-timeout' })
+      if (operation === 'send') return { ok: true, messageId: 'remote-message', state: 'accepted' }
+      if (operation === 'create') return { ok: true, sessionId: 'created', messageId: 'first-message' }
+      return { ok: true, messageId: 'remote-message', state: 'claimed' }
+    },
+  } } } })
+  const send = tools.get('send_agent_message')
+  const args = { to, content: '请执行任务', requestId: 'task-1' }
+  await assert.rejects(send.execute(args, { agent }), /peer-timeout.*task-1/)
+  const sent = await send.execute(args, { agent })
+  assert.deepEqual(calls[0], calls[1])
+  assert.equal(calls[1].payload.senderSessionId, 'session-sender')
+  assert.equal(sent.messageId, 'remote-message')
+  assert.equal(sent.to, to)
+  const created = await tools.get('create_session').execute({
+    peerNodeId, workspaceId: 'target-workspace', content: '请执行首条任务', requestId: 'create-1',
+  }, { agent })
+  assert.equal(created.address, `zr~${peerNodeId}~created`)
+  assert.equal(created.requestId, 'create-1')
+  const delivery = await tools.get('check_delivery').execute({ to, messageId: sent.messageId }, { agent })
+  assert.equal(delivery.entries[0].state, 'claimed')
+  assert.equal(calls[3].payload.senderSessionId, 'session-sender')
+})
+
 test('Host Config 的 volatile 字段只收窄投递细节，始终保留 messageId', async () => {
   assert.equal(Config.dict.showTechnicalDetails.meta.volatile, true)
   assert.equal(Config.dict.showTechnicalDetails.meta.default, true)

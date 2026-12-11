@@ -2,7 +2,7 @@
 
 English | [中文](./README.md)
 
-> A cross-session Agent communication plugin for DeepSeek Harness: it lets different Agent sessions running in the same process send and receive messages to each other, just like messaging.
+> Send messages between independent DeepSeek Harness sessions. Authorized Zen peers can also create remote sessions and exchange text messages.
 
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
 
@@ -166,7 +166,7 @@ pnpm peers check
 - One Session pair, regardless of direction, may receive at most 10 deliveries in a rolling 60-second window. The 11th is rejected before the target Inbox is changed. This window belongs to the current Harness process and resets on restart.
 - Automatically resuming an offline session uses the **default model** (it does not inherit a model manually selected earlier in that session); if resume fails, the message is not written to the target Inbox.
 - A query without `messageId` filters the current process's 1000 most recent sends (FIFO eviction) to messages the calling session sent to the target. After a restart, a lookup by known `messageId` returns the persisted receipt state. The `sentAt` and `mode` fields come from in-process bookkeeping.
-- Cross-process / cross-machine communication is out of scope.
+- Cross-Host delivery supports text with `followup` on a Zen peer network. Each receiving Host grants access to the peer's full public-key fingerprint and explicitly selects allowed workspaces, presets, or sessions. See the [cross-Host configuration example](./README.md#跨-host-创建和投递). Use the same `requestId` and arguments after an uncertain outcome.
 
 ## License
 

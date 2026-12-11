@@ -1,0 +1,323 @@
+const assert = require('node:assert/strict')
+const { test } = require('node:test')
+const { createCrossHostHandlers } = require('../lib/cross-host.js')
+
+const peerNodeId = 'abababab'
+const peerFingerprint = 'ab'.repeat(32)
+const sender = { senderSessionId: 'session-sender', senderTitle: 'Sender' }
+const sendPayload = { ...sender, requestId: 'request-1', targetSessionId: 'session-target', content: 'Please run the task.' }
+const createPayload = { ...sender, requestId: 'create-1', workspaceId: 'workspace-a', content: 'Please run the first task.' }
+
+function makeHost() {
+  const live = new Map()
+  const sessions = new Map()
+  const workspaces = new Map()
+  const archivedSessionIds = []
+  const counters = { create: 0, resolve: 0, enqueue: 0, flush: 0, open: 0, reserve: 0, titleReads: [] }
+  const controls = { failAttach: false, flushMode: 'durable', beforeResolve: undefined, beforeFlush: undefined }
+  const allowed = {
+    fingerprint: peerFingerprint,
+    createWorkspaceIds: ['workspace-a'],
+    createPresets: ['standard'],
+    sendSessionIds: ['session-target'],
+    sendWorkspaceIds: [],
+    allowResume: false,
+  }
+  const peerGrants = { [peerNodeId]: allowed }
+  function load(id) {
+    const stored = sessions.get(id)
+    if (!stored) return undefined
+    const events = structuredClone(stored.events)
+    const session = { header: stored.header, ownEvents: () => events.slice(stored.inheritedEventCount), events }
+    const nextTurn = []
+    for (const event of events) {
+      if (event.type === 'agent/inbox/spliced') nextTurn.splice(event.data.start, event.data.removedCount ?? 0, ...event.data.inserted)
+    }
+    const agent = {
+      session,
+      status: 'idle',
+      title: `Live ${id}`,
+      splice(start, removedCount, inserted, outcome) {
+        nextTurn.splice(start, removedCount, ...inserted)
+        events.push({ seq: events.length, type: 'agent/inbox/spliced', data: { target: 'next-turn', start, removedCount, inserted, outcome } })
+      },
+      followup(message) {
+        counters.enqueue++
+        this.splice(nextTurn.length, 0, [message])
+      },
+    }
+    live.set(id, agent)
+    return agent
+  }
+  function addSession(id, { cwd = '/workspace/a', origin, inherited = [], preset = 'standard', loaded = true } = {}) {
+    const header = { id, cwd, origin, isSeeded: inherited.length > 0, agentPreset: preset }
+    const events = inherited.map((event, seq) => ({ ...structuredClone(event), seq }))
+    sessions.set(id, { header, events, inheritedEventCount: inherited.length })
+    return loaded ? load(id) : undefined
+  }
+  function addWorkspace(id, path, sessionIds = []) {
+    const workspace = {
+      id, path, title: `Title ${id}`, sessionIds,
+      async attachSession(sessionId) {
+        if (controls.failAttach) throw new Error('workspace write failed')
+        assert.equal(sessions.get(sessionId)?.header.cwd, path)
+        if (!sessionIds.includes(sessionId)) sessionIds.push(sessionId)
+      },
+    }
+    workspaces.set(id, workspace)
+    return workspace
+  }
+  addWorkspace('workspace-a', '/workspace/a', ['session-target'])
+  addWorkspace('workspace-private', '/workspace/private')
+  addSession('session-target')
+  const services = {
+    workspaceRegistry: { archivedSessionIds, list: () => [...workspaces.values()], get: (id) => workspaces.get(id) },
+    agentPresets: {
+      defaultId: 'standard',
+      list: async () => [{ id: 'standard' }, { id: 'restricted' }, { id: 'broken', broken: {} }],
+    },
+    sessionQuery: {
+      listSessions: async () => [...sessions.values()].map(({ header }) => ({ header })),
+      async readTitleSnapshots(ids) {
+        counters.titleReads.push(...ids)
+        return ids.map((sessionId) => ({ status: 'fulfilled', sessionId, value: { title: { title: `Stored ${sessionId}` } } }))
+      },
+    },
+    sessionController: {
+      async create({ sessionId, workspaceId, agentPreset }) {
+        counters.create++
+        // Match Core's dangerous fallback so a repeated create fails this test.
+        if (sessions.has(sessionId)) return { sessionId: 'core-minted-extra-session' }
+        const workspace = workspaces.get(workspaceId)
+        addSession(sessionId, { cwd: workspace.path, preset: agentPreset })
+        await workspace.attachSession(sessionId)
+        return { sessionId, agentPreset }
+      },
+      async resolveAgent(sessionId) {
+        counters.resolve++
+        await controls.beforeResolve?.()
+        const agent = live.get(sessionId) ?? load(sessionId)
+        return agent ? { agent } : { error: { code: 'session/not-found' } }
+      },
+    },
+    sessions: {
+      async flush(session) {
+        counters.flush++
+        await controls.beforeFlush?.()
+        if (controls.flushMode === 'no-listener') return false
+        if (controls.flushMode === 'write-failed') throw new Error('disk failure')
+        if (controls.flushMode === 'durable') sessions.get(session.header.id).events = structuredClone(session.events)
+        return true
+      },
+    },
+    sessionPersistence: {
+      async open(id, access) {
+        counters.open++
+        assert.equal(access, 'read')
+        const stored = sessions.get(id)
+        if (!stored) throw Object.assign(new Error('missing session'), { name: 'SessionPersistenceNotFoundError' })
+        return {
+          header: stored.header,
+          inheritedEventCount: stored.inheritedEventCount,
+          read: async (start = 0, length = Infinity) => ({ events: stored.events.slice(start, start + length) }),
+          close: async () => {},
+        }
+      },
+    },
+  }
+  function startHandler() {
+    return createCrossHostHandlers({
+      ctx: { agents: { get: (id) => live.get(id) }, get: (name) => services[name] },
+      grants: () => peerGrants,
+      readLogicalSession: async (id) => {
+        const stored = sessions.get(id)
+        return stored && { session: stored.header, events: stored.events, inheritedEventCount: stored.inheritedEventCount }
+      },
+      ownEventsOf: (session) => session.ownEvents?.() ?? session.events.slice(session.inheritedEventCount),
+      assertTargetAvailable: () => {},
+      titleOf: (agent) => agent.title,
+      reservePairSend: () => {
+        counters.reserve++
+        return () => counters.reserve--
+      },
+    })
+  }
+  let handle = startHandler()
+  return {
+    addSession, addWorkspace, allowed, archivedSessionIds, controls, counters, live, services, sessions, workspaces, peerGrants,
+    restart() { live.clear(); handle = startHandler() },
+    remote: (operation, payload, identity = {}) => handle({ peerNodeId, peerFingerprint, operation, payload, ...identity }),
+    local: (operation, payload) => handle({ operation, payload }),
+  }
+}
+
+function latestInsert(host, sessionId) {
+  return host.sessions.get(sessionId).events.findLast((event) => event.type === 'agent/inbox/spliced' && event.data.inserted.length > 0)
+    .data.inserted[0]
+}
+
+function deferred() {
+  let resolve
+  const promise = new Promise((done) => { resolve = done })
+  return { promise, resolve }
+}
+
+test('cross-Host send serializes retries and acknowledges after durable insert', async () => {
+  const host = makeHost()
+  const enteredFlush = deferred()
+  const continueFlush = deferred()
+  host.controls.beforeFlush = async () => { enteredFlush.resolve(); await continueFlush.promise }
+  let answered = false
+  const first = host.remote('send', sendPayload).then((result) => { answered = true; return result })
+  await enteredFlush.promise
+  const sameRequest = host.remote('send', { ...sendPayload, senderTitle: 'Renamed sender' })
+  const conflict = host.remote('send', { ...sendPayload, content: 'Changed body' })
+  assert.equal(answered, false)
+  assert.equal(host.sessions.get('session-target').events.length, 0)
+  continueFlush.resolve()
+  const result = await first
+  assert.equal(result.ok, true)
+  assert.equal(result.state, 'accepted')
+  assert.equal((await sameRequest).messageId, result.messageId)
+  assert.equal((await conflict).code, 'REQUEST_CONFLICT')
+  assert.equal(host.counters.enqueue, 1)
+  assert.equal(host.counters.reserve, 1)
+  const message = latestInsert(host, 'session-target')
+  assert.equal(message.source.kind, 'dsh-agent-message')
+  assert.equal(message.source.form, 'relay')
+  assert.equal(message.source.protocolVersion, 1)
+  assert.equal(message.source.senderHostId, peerNodeId)
+  assert.equal(message.source.senderSessionId, `zr~${peerNodeId}~${sender.senderSessionId}`)
+  assert.equal(message.content[0].text, `<dsh-agent-message>{"senderSessionId":"zr~${peerNodeId}~${sender.senderSessionId}"}</dsh-agent-message>\n\n${sendPayload.content}`)
+})
+
+test('an in-memory insert or unrelated flush listener cannot produce a success ACK', async () => {
+  const host = makeHost()
+  for (const [mode, code] of [['no-listener', 'PERSISTENCE_UNAVAILABLE'], ['write-failed', 'PERSISTENCE_FAILED'], ['no-writer', 'PERSISTENCE_FAILED']]) {
+    host.controls.flushMode = mode
+    assert.equal((await host.remote('send', sendPayload)).code, code)
+  }
+  host.controls.flushMode = 'durable'
+  assert.equal((await host.remote('send', sendPayload)).ok, true)
+  assert.equal(host.counters.enqueue, 1)
+})
+
+test('lost ACK, target restart and claimed delivery recover without duplicating or resuming', async () => {
+  const host = makeHost()
+  const { messageId } = await host.remote('send', sendPayload)
+  const payload = { senderSessionId: sender.senderSessionId, targetSessionId: sendPayload.targetSessionId, messageId }
+  assert.equal((await host.remote('delivery', payload)).state, 'pending')
+  const agent = host.live.get(sendPayload.targetSessionId)
+  agent.splice(0, 1, [])
+  await host.services.sessions.flush(agent.session)
+  host.restart()
+  assert.equal((await host.remote('send', sendPayload)).messageId, messageId)
+  assert.equal((await host.remote('delivery', payload)).state, 'claimed')
+  assert.equal((await host.remote('delivery', { ...payload, senderSessionId: 'other-session' })).state, 'unknown')
+  assert.equal(host.counters.enqueue, 1)
+  assert.equal(host.counters.resolve, 0)
+  assert.equal((await host.remote('send', { ...sendPayload, requestId: 'new-request' })).code, 'RESUME_DISABLED')
+})
+
+test('forks require a first own insertion and replay inherited queue positions for receipts', async () => {
+  const host = makeHost()
+  const parent = await host.remote('send', sendPayload)
+  const forkId = 'session-fork'
+  host.allowed.sendSessionIds.push(forkId)
+  host.addSession(forkId, { inherited: host.sessions.get(sendPayload.targetSessionId).events })
+  const delivery = { senderSessionId: sender.senderSessionId, targetSessionId: forkId, messageId: parent.messageId }
+  assert.equal((await host.remote('delivery', delivery)).state, 'unknown')
+  const own = await host.remote('send', { ...sendPayload, targetSessionId: forkId })
+  const fork = host.live.get(forkId)
+  fork.splice(1, 1, [], 'canceled')
+  await host.services.sessions.flush(fork.session)
+  assert.equal((await host.remote('delivery', { ...delivery, messageId: own.messageId })).state, 'discarded')
+})
+
+test('wrong peer keys and inaccessible targets are rejected before persistence reads or resume', async () => {
+  const host = makeHost()
+  assert.equal((await host.remote('send', sendPayload, { peerFingerprint: 'abababab' + 'cd'.repeat(28) })).code, 'FORBIDDEN')
+  assert.equal((await host.remote('send', { ...sendPayload, targetSessionId: 'private' })).code, 'FORBIDDEN')
+  assert.equal((await host.remote('create', { ...createPayload, workspaceId: 'workspace-private' })).code, 'FORBIDDEN')
+  assert.equal((await host.local('send', sendPayload)).code, 'FORBIDDEN')
+  assert.equal((await host.remote('send', { ...sendPayload, senderSessionId: 'zr~spoof~session-x' })).code, 'INVALID_REQUEST')
+  assert.equal(host.counters.open, 0)
+  assert.equal(host.counters.resolve, 0)
+  host.restart()
+  host.allowed.allowResume = true
+  host.controls.beforeResolve = () => { host.allowed.allowResume = false }
+  assert.equal((await host.remote('send', sendPayload)).code, 'RESUME_DISABLED')
+  assert.equal(host.counters.enqueue, 0)
+})
+
+test('create retries recover partial attach and survive restart using the same session and message', async () => {
+  const host = makeHost()
+  host.controls.failAttach = true
+  assert.equal((await host.remote('create', createPayload)).code, 'CREATE_FAILED')
+  host.restart()
+  host.controls.failAttach = false
+  const created = await host.remote('create', createPayload)
+  assert.equal(created.ok, true)
+  assert.ok(host.workspaces.get(createPayload.workspaceId).sessionIds.includes(created.sessionId))
+  assert.equal(host.counters.create, 1)
+  assert.equal(host.counters.resolve, 1)
+  host.restart()
+  assert.deepEqual(await host.remote('create', createPayload), created)
+  assert.equal(host.counters.resolve, 1)
+  assert.equal(host.counters.enqueue, 1)
+  assert.equal((await host.remote('create', { ...createPayload, content: 'Different task' })).code, 'REQUEST_CONFLICT')
+  assert.equal((await host.remote('delivery', { senderSessionId: sender.senderSessionId, targetSessionId: created.sessionId, messageId: created.messageId })).code, 'FORBIDDEN')
+  const local = await host.local('create', createPayload)
+  assert.equal(local.ok, true)
+  assert.notEqual(local.sessionId, created.sessionId)
+  assert.equal(latestInsert(host, local.sessionId).source.senderSessionId, sender.senderSessionId)
+})
+
+test('create enforces the default preset grant and refuses to adopt an unrelated existing session', async () => {
+  const host = makeHost()
+  host.services.agentPresets.defaultId = 'restricted'
+  assert.equal((await host.remote('create', createPayload)).code, 'FORBIDDEN')
+  assert.equal(host.counters.create, 0)
+  const roster = host.services.agentPresets
+  host.services.agentPresets = undefined
+  assert.equal((await host.remote('create', { ...createPayload, agentPreset: 'standard' })).code, 'CREATE_FAILED')
+  assert.equal(host.counters.create, 0)
+  host.services.agentPresets = roster
+  roster.defaultId = 'standard'
+  host.controls.failAttach = true
+  assert.equal((await host.remote('create', createPayload)).code, 'CREATE_FAILED')
+  const sessionId = [...host.sessions.keys()].find((id) => id !== sendPayload.targetSessionId)
+  host.sessions.get(sessionId).header.cwd = '/workspace/private'
+  host.restart()
+  host.controls.failAttach = false
+  assert.equal((await host.remote('create', createPayload)).code, 'REQUEST_CONFLICT')
+  assert.equal(host.counters.create, 1)
+  assert.equal(host.counters.resolve, 0)
+  assert.equal(host.counters.enqueue, 0)
+})
+
+test('list returns granted workspaces, presets and ordinary visible sessions only', async () => {
+  const host = makeHost()
+  const workspace = host.workspaces.get('workspace-a')
+  for (const id of ['session-archived', 'session-child', 'session-offline']) workspace.sessionIds.push(id)
+  host.addSession('session-archived')
+  host.addSession('session-child', { origin: 'subagent' })
+  host.addSession('session-offline', { loaded: false })
+  host.addSession('session-private')
+  host.addSession('session-exact', { cwd: '/workspace/private', loaded: false })
+  host.workspaces.get('workspace-private').sessionIds.push('session-exact')
+  host.archivedSessionIds.push('session-archived')
+  host.allowed.sendWorkspaceIds.push(workspace.id)
+  host.allowed.sendSessionIds.push('session-exact')
+  const result = await host.remote('list', {})
+  assert.deepEqual(result.workspaces.map(({ id }) => id), ['workspace-a'])
+  assert.deepEqual(result.presets, ['standard'])
+  assert.deepEqual(result.sessions, [
+    { id: 'session-target', title: 'Live session-target', workspaceId: 'workspace-a', state: 'idle' },
+    { id: 'session-offline', title: 'Stored session-offline', workspaceId: 'workspace-a', state: 'offline' },
+    { id: 'session-exact', title: 'Stored session-exact', state: 'offline' },
+  ])
+  assert.deepEqual(host.counters.titleReads, ['session-target', 'session-offline', 'session-exact'])
+  assert.deepEqual((await host.local('list', {})).presets, ['standard', 'restricted'])
+  assert.equal(host.counters.resolve, 0)
+})

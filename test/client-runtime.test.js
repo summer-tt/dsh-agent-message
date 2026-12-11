@@ -272,6 +272,28 @@ test('跨会话 relay 折叠时显示当前标题和首句，同时保留展开�
   }
 })
 
+test('跨 Host 消息卡显示发送会话及 Host，避免打开同名本地会话', async () => {
+  const host = 'aabbccdd'
+  const from = `zr~${host}~session-sender`
+  const h = await harness('cross-host-relay-slot', { currentChat: true, sessions: { 'session-sender': { displayTitle: '本地同 ID 会话' } } })
+  try {
+    h.client.apply(h.ctx)
+    const index = h.registered.findIndex(entry => entry.name === 'conversation.chat.turn-trigger.relay')
+    const message = {
+      time: 1000,
+      content: [{ type: 'text', text: `<dsh-agent-message>{"senderSessionId":"${from}"}</dsh-agent-message>\n\n远端正文。` }],
+      source: { kind: 'dsh-agent-message', form: 'relay', senderSessionId: from, senderHostId: host, senderTitle: '远端会话' },
+    }
+    const matched = h.registered[index].select({ message })
+    const card = renderTree(h.components[index]({ sessionId: 'session-target', message, matched, waking: true }))
+    assert.match(textOf(card), /远端会话.*发来消息Host aabbccdd/)
+    assert.doesNotMatch(textOf(card), /本地同 ID 会话|dsh-agent-message/)
+    assert.equal(findNodes(card, node => node.props.role === 'link').length, 0)
+  } finally {
+    await h.restore()
+  }
+})
+
 test('消息卡时间使用浏览器本地日期和 Chat 词条，当天省略日期，跨年保留年份', async () => {
   const now = Date.now
   const previousZone = process.env.TZ
