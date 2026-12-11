@@ -363,13 +363,15 @@ function remotePeer(alias, root, webPushRoot) {
 const { readFile } = require('node:fs/promises');
 (${readFixtureJson.toString()})(process.argv[1]).then(result => console.log(JSON.stringify(result ?? null)))
 `, file))
+  const readText = async file => run('read fixture configuration', process.execPath, '-e',
+    "process.stdout.write(require('fs').readFileSync(process.argv[1]))", file)
   const readLogs = async sessions => new Map(JSON.parse(await run('read fixture Session logs', process.execPath, '-e', `
 const { readFile, readdir } = require('node:fs/promises');
 const { join } = require('node:path');
 (${readSessions.toString()})(process.argv[1]).then(result => console.log(JSON.stringify([...result])))
 `, sessions)))
   return {
-    alias, readJson, readLogs,
+    alias, readJson, readLogs, readText,
     async copy(host) {
       if (!initialized) {
         await run('create private root', 'mkdir', '-m', '700', '--', root)
@@ -458,6 +460,7 @@ async function prepareProfile(root, label, installRoot, zenRoot, modelOrigin, pe
   return {
     label, root, cli: join(dirname(cliManifest), cliPackage.bin.dsh), version: cliPackage.version,
     dshHome, workspace, sessions, env, peer,
+    readPatch: () => peer ? peer.readText(join(profile, 'cordis.patch.yml')) : readFile(join(profile, 'cordis.patch.yml'), 'utf8'),
     readJson: file => peer ? peer.readJson(join(dshHome, file)) : readFixtureJson(join(dshHome, file)),
     readLogs: () => peer ? peer.readLogs(sessions) : readSessions(sessions),
     async config(bootstrap, grant) {
@@ -471,7 +474,9 @@ async function prepareProfile(root, label, installRoot, zenRoot, modelOrigin, pe
         { id: 'agent-default-model', config: { provider, model } },
         { id: 'llm-pi-ai', config: { providers: { [provider]: {
           api: 'openai-completions', apiKeyEnv: 'CROSS_HOST_MODEL_KEY', baseURL: `${modelOrigin}/v1`,
-          models: [{ id: model, input: ['text'], contextWindow: 65_536, maxTokens: 4096 }],
+          models: [{ id: model, input: ['text'], contextWindow: 65_536, maxTokens: 4096 },
+            ...(testExplicitModel ? [{ id: explicitModel.model, input: ['text'], contextWindow: 65_536, maxTokens: 4096,
+              reasoningEfforts: { off: null, high: 'high' }, compat: { supportsReasoningEffort: true } }] : [])],
         } } } },
         { id: 'llm-deepseek', disabled: true },
         { id: 'llm-deepseek-account', disabled: true },
@@ -766,6 +771,7 @@ async function main() {
       await host.config(false, {
         nodeId: remote.nodeId, fingerprint: remote.fingerprint,
         createWorkspaceIds: index === 1 ? [own.workspaceId] : [], createPresets: index === 1 ? [own.preset] : [],
+        ...(testExplicitModel && index === 1 ? { createModels: [{ provider, model: explicitModel.model, reasoningEfforts: ['high'] }] } : {}),
         sendWorkspaceIds: [own.workspaceId], sendSessionIds: index === 1 ? [own.coldSessionId] : [], allowResume: false,
       })
       const web = await bootWeb(host, { modelPort, gatewayPort: gateway.port, webPort: host.peer ? await reservePort() : 0 })
@@ -828,7 +834,8 @@ async function main() {
     const createMessageId = assertRelay(creates[0], state.A, state.created.sessionId, createText)
     const replyMessageId = assertRelay(replies[0], state.B, state.A.sessionId, replyText)
     if (testExplicitModel) {
-      const patch = await hosts[1].readJson(`profiles/${profileName}/cordis.patch.yml`)
+      const { parse } = createRequire(join(installRoot, 'package.json'))('yaml')
+      const patch = parse(await hosts[1].readPatch())
       assert.deepEqual(patch.find(row => row.id === 'agent-default-model').config, { provider, model })
       console.log('PASS explicit model and reasoning effort reached the remote provider with the profile default intact')
     }
