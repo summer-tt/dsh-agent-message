@@ -127,7 +127,7 @@ function modelEndpoint(state, failures) {
       && ([startText, createText, replyText, mentionPrompt].some(marker => textOf(message).endsWith(marker))
         || textOf(message).includes('[DSH session target:')))
     const text = textOf(user)
-    const explicitRequest = testExplicitModel && text.endsWith(`\n\n${createText}`)
+    const explicitRequest = testExplicitModel && (text.endsWith(`\n\n${createText}`) || text.includes('[DSH session target:'))
     assert.equal(body.model, explicitRequest ? explicitModel.model : model)
     if (explicitRequest) assert.equal(body.reasoning_effort, explicitModel.reasoningEffort)
     const tool = id => body.messages.find(message => message.role === 'tool' && message.tool_call_id === `call_${id}`)
