@@ -169,6 +169,7 @@ async function harness(slug, options = {}) {
     if (options.lackingConfigForms === true) return
     callback({ slots: ctx.slots, configForms })
   }
+  if (options.zenSessionTargets) ctx.zenSessionTargets = options.zenSessionTargets
   if (options.sidebar) {
     ctx.sidebarRightTabs = { get: kind => kind === 'subagentchat' ? {} : undefined }
     ctx.sidebarRight = { mounted: { getSnapshot: () => options.sidebar.owner }, openResource: options.sidebar.open }
@@ -287,8 +288,72 @@ test('跨 Host 消息卡显示发送会话及 Host，避免打开同名本地会
     const matched = h.registered[index].select({ message })
     const card = renderTree(h.components[index]({ sessionId: 'session-target', message, matched, waking: true }))
     assert.match(textOf(card), /远端会话.*发来消息Host aabbccdd/)
-    assert.doesNotMatch(textOf(card), /本地同 ID 会话|dsh-agent-message/)
+    assert.doesNotMatch(textOf(card), /本地同 ID 会话|dsh-agent-message|无法打开此会话/)
     assert.equal(findNodes(card, node => node.props.role === 'link').length, 0)
+  } finally {
+    await h.restore()
+  }
+})
+
+test('跨 Host 卡片只使用 Zen 已验证且当前列出的地址，投递状态独立于打开权限', async () => {
+  const hostId = 'aabbccdd'
+  const nativeId = 'session-twin'
+  const peerId = `zr~${hostId}~${nativeId}`
+  const fingerprint = hostId + '00'.repeat(28)
+  const owner = 'zr~12345678~session-owner'
+  let address = peerId
+  let verified = true
+  const options = { currentChat: true, sessions: {
+    [nativeId]: { title: '本机同 ID' }, [peerId]: { title: 'Zen 目录现名' },
+  }, ids: [nativeId], zenSessionTargets: {
+    openAddress: (host, id, key) => verified && host === hostId && id === nativeId &&
+      (key === undefined || key === fingerprint) ? address : undefined,
+    hostLabel: id => id === peerId ? '工作主机 B' : '本机',
+  } }
+  const h = await harness('verified-cross-host-cards', options)
+  try {
+    h.client.apply(h.ctx)
+    const renderReceived = (sourceOverride = {}) => renderRelay(h, 'conversation.chat.context.relay', { sessionId: owner, message: {
+      content: [{ type: 'text', text: '跨 Host 正文' }],
+      source: { kind: 'dsh-agent-message', form: 'relay', senderSessionId: peerId, senderHostId: hostId,
+        senderTitle: '投递时的发送方标题', senderHostFingerprint: fingerprint, ...sourceOverride },
+    } })
+    const renderTool = h.components[h.registered.findIndex(entry => entry.key === 'send_agent_message')]
+    const renderSent = (phase, meta = {}) => renderTree(renderTool({ sessionId: owner, phase,
+      block: { args: { complete: key => key === 'to', text: () => peerId },
+        meta: { to: peerId, targetTitle: '投递时的收件方标题', targetHostId: hostId, ...meta } },
+      useDisclosure: () => ({ expanded: false }),
+    }))
+    const links = tree => findNodes(tree, node => node.props.role === 'link')
+    const verifyPlain = (tree, expected) => {
+      assert.match(textOf(tree), expected)
+      assert.doesNotMatch(textOf(tree), /无法打开此会话|本机同 ID|Zen 目录现名|工作主机 B/)
+      assert.equal(links(tree).length, 0)
+    }
+    verifyPlain(renderReceived(), /投递时的发送方标题/)
+    verifyPlain(renderSent('preparing'), /zr~aabbccdd~session-twin.*发送中/)
+    verifyPlain(renderSent('result'), /投递时的收件方标题.*收件箱已接收/)
+
+    options.ids.push(peerId)
+    for (const tree of [renderReceived(), renderSent('preparing'), renderSent('result', { targetHostFingerprint: fingerprint })]) {
+      assert.match(textOf(tree), /Zen 目录现名.*Host 工作主机 B/)
+      assert.equal(links(tree).length, 1)
+      links(tree)[0].props.onClick()
+    }
+    assert.deepEqual(h.opened, [peerId, peerId, peerId])
+    verifyPlain(renderReceived({ senderHostFingerprint: hostId + 'ff'.repeat(28) }), /投递时的发送方标题/)
+    verifyPlain(renderSent('result', { targetHostFingerprint: hostId + 'ff'.repeat(28) }), /收件箱已接收/)
+    verifyPlain(renderReceived({ senderHostId: '12345678' }), /投递时的发送方标题/)
+
+    const beforeRevocation = links(renderReceived())[0]
+    verified = false
+    beforeRevocation.props.onClick()
+    assert.equal(h.opened.length, 3)
+    verifyPlain(renderReceived(), /投递时的发送方标题/)
+    verified = true
+    address = nativeId
+    links(renderReceived())[0].props.onClick()
+    assert.equal(h.opened.at(-1), nativeId, 'Zen may verify that the sender is native to the presentation Host')
   } finally {
     await h.restore()
   }

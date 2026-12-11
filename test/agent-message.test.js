@@ -119,11 +119,14 @@ test('远端工具用调用会话身份发送，丢失回执时保留原请求 I
   const calls = []
   const peerNodeId = 'aabbccdd'
   const to = `zr~${peerNodeId}~session-target`
+  const fingerprint = peerNodeId + '00'.repeat(28)
+  let online = true
   const { tools } = setup({ agents: [agent], services: { zenRemote: { agentSessions: {
+    peers: () => [{ nodeId: peerNodeId, peerFingerprint: fingerprint, online }],
     async invoke(nodeId, operation, payload) {
       calls.push({ nodeId, operation, payload })
       if (calls.length === 1) throw Object.assign(new Error('lost ACK'), { code: 'peer-timeout' })
-      if (operation === 'send') return { ok: true, messageId: 'remote-message', state: 'accepted' }
+      if (operation === 'send') return { ok: true, messageId: 'remote-message', state: 'accepted', targetHostFingerprint: peerNodeId + 'ff'.repeat(28) }
       if (operation === 'create') return { ok: true, sessionId: 'created', messageId: 'first-message' }
       return { ok: true, messageId: 'remote-message', state: 'claimed' }
     },
@@ -144,6 +147,10 @@ test('远端工具用调用会话身份发送，丢失回执时保留原请求 I
   const delivery = await tools.get('check_delivery').execute({ to, messageId: sent.messageId }, { agent })
   assert.equal(delivery.entries[0].state, 'claimed')
   assert.equal(calls[3].payload.senderSessionId, 'session-sender')
+  assert.equal(sent.targetHostFingerprint, fingerprint)
+  online = false
+  const unverified = await send.execute(args, { agent })
+  assert.equal(Object.hasOwn(unverified, 'targetHostFingerprint'), false)
 })
 
 test('Host Config 的 volatile 字段只收窄投递细节，始终保留 messageId', async () => {

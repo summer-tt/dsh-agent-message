@@ -204,6 +204,7 @@ function modelEndpoint(state, failures) {
           return rows.length === 1 && rows
         })
         state.replyBeforeRetry = row.message.id
+        await state.retryReply.promise
         return call('send_retry', 'send_agent_message', args)
       }
       assert.match(textOf(tool('send_retry')), /目标收件箱已接纳/)
@@ -255,6 +256,7 @@ const bridgeCode = `
 import { readFile, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 export const name = 'cross-host-check'
 export function apply(ctx) {
   const root = process.env.DSH_HOME
@@ -292,6 +294,15 @@ export function apply(ctx) {
         if (result?.ok === true && drop.delete(requestId)) {
           await writeFile(join(root, 'ack-' + requestId + '.json'), JSON.stringify(result))
           throw Object.assign(new Error('Synthetic lost successful ACK'), { code: 'FIXTURE_ACK_LOST' })
+        }
+        if (result?.ok === true && requestId === ${JSON.stringify(replyKey)}) {
+          const deadline = Date.now() + ${timeout}
+          for (;;) {
+            try { await readFile(join(root, 'release-reply')); break } catch (error) {
+              if (error.code !== 'ENOENT' || Date.now() >= deadline) throw error
+            }
+            await delay(25)
+          }
         }
         return result
       }
@@ -618,32 +629,39 @@ async function openSession(page, workspaceId, sessionId) {
   await page.locator(`[data-conversation-session="${sessionId}"]`).waitFor()
 }
 
-async function checkCard(page, direction, text, receipt) {
-  const state = receipt === undefined ? '' : '[data-state="accepted"]'
-  const candidates = page.locator(`.agent-msg-card[data-direction="${direction}"]${state}`)
-  await candidates.first().waitFor({ state: 'attached' })
-  for (const card of await candidates.all()) {
-    const summary = await card.textContent()
-    if (!summary.includes(text.slice(0, 25))) continue
-    if (!await card.isVisible()) {
-      const turn = await card.evaluate(element => element.closest('[data-chat-turn]')?.dataset.chatTurn)
-      const expanded = page.locator(`[data-turn-process="${turn}"][aria-expanded="false"]`)
-      if (await expanded.isVisible()) await expanded.click()
-      const group = card.locator('xpath=ancestor::*[@data-chat-group-key][1]')
-      const header = group.locator('[data-process-activity][aria-expanded="false"]').first()
-      if (await header.isVisible()) await header.click()
-    }
-    const toggle = card.locator('.agent-msg-card-toggle')
-    await toggle.click()
-    await card.getByText(text, { exact: true }).waitFor()
-    assert.ok(!(await card.textContent()).includes(openTag), 'rendered card hides relay protocol delimiters')
-    if (receipt !== undefined) {
-      assert.equal(await card.getAttribute('data-state'), 'accepted')
-      assert.equal(await card.locator('.agent-msg-card-receipt code').textContent(), receipt)
-    }
-    return
+async function findCard(page, direction, text, state = '') {
+  const filter = state ? `[data-state="${state}"]` : ''
+  const card = page.locator(`.agent-msg-card[data-direction="${direction}"]${filter}`)
+    .filter({ hasText: text.slice(0, 25) }).first()
+  await card.waitFor({ state: 'attached' })
+  if (!await card.isVisible()) {
+    const turn = await card.evaluate(element => element.closest('[data-chat-turn]')?.dataset.chatTurn)
+    const expanded = page.locator(`[data-turn-process="${turn}"][aria-expanded="false"]`)
+    if (await expanded.isVisible()) await expanded.click()
+    const group = card.locator('xpath=ancestor::*[@data-chat-group-key][1]')
+    const header = group.locator('[data-process-activity][aria-expanded="false"]').first()
+    if (await header.isVisible()) await header.click()
   }
-  throw new Error(`Missing ${direction} card for ${text}`)
+  await card.waitFor()
+  return card
+}
+
+async function checkCard(page, direction, text, receipt) {
+  const card = await findCard(page, direction, text, receipt === undefined ? '' : 'accepted')
+  await card.locator('.agent-msg-card-toggle').click()
+  await card.getByText(text, { exact: true }).waitFor()
+  assert.ok(!(await card.textContent()).includes(openTag), 'rendered card hides relay protocol delimiters')
+  if (receipt !== undefined) {
+    assert.match(await card.locator('.agent-msg-card-status').textContent(), /Accepted by inbox|收件箱已接收/)
+    assert.equal(await card.locator('.agent-msg-card-receipt code').textContent(), receipt)
+  }
+  return card
+}
+
+async function assertPlainEndpoint(card) {
+  const title = card.locator('.agent-msg-card-title')
+  assert.equal(await title.getByRole('link').count(), 0, 'an unshared Session has no opening link')
+  assert.equal(await title.getByRole('status').count(), 0, 'navigation does not report a delivery error')
 }
 
 async function shareFixtureSession({ page, url }, sessionId) {
@@ -724,7 +742,7 @@ async function main() {
   const remoteDependencies = process.env.DSH_SSH_ZEN_DEPS ?? (dirname(dirname(zenRoot)).endsWith('/dsh-zen-remote')
     ? dirname(dirname(zenRoot)) : zenRoot)
   let peer
-  const state = {}
+  const state = { retryReply: Promise.withResolvers() }
   const failures = []
   const pageErrors = []
   const pages = []
@@ -816,14 +834,26 @@ async function main() {
     assert.equal(rpc.result?.ok, true)
     await A.page.getByText(finishA, { exact: true }).waitFor()
     await A.page.getByText(finishReply, { exact: true }).waitFor()
+    const beforeBrowserB = await hosts[1].readLogs()
+    assert.deepEqual([...beforeBrowserB.keys()].sort(), [...originalB.keys(), state.created.sessionId].sort(),
+      'denied create leaves no additional Session log before the browser can create a draft')
+    await openBrowser(B.page, B.url)
+    await openSession(B.page, state.B.workspaceId, state.created.sessionId)
+    state.retryReply.resolve()
+    try {
+      const pending = await findCard(B.page, 'sent', replyText, 'pending')
+      await assertPlainEndpoint(pending)
+      assert.match(await pending.locator('.agent-msg-card-status').textContent(), /Sending|发送中/)
+    } finally {
+      await writeFile(join(hosts[1].dshHome, 'release-reply'), '')
+    }
+    console.log('PASS the unshared target remains plain during an in-flight send')
     const logsB = await waitFor('B persisted successful send result', async () => {
       const logs = await hosts[1].readLogs()
       return logs.get(state.created.sessionId)?.some(event => event.type === 'tool/result'
         && event.data.message?.toolCallId === 'call_send_retry') && logs
     })
     const logsA = await hosts[0].readLogs()
-    await openBrowser(B.page, B.url)
-    await openSession(B.page, state.B.workspaceId, state.created.sessionId)
     await B.page.getByText(finishB, { exact: true }).waitFor()
     const creates = matchingRelays(logsB, createText)
     const replies = matchingRelays(logsA, replyText)
@@ -850,20 +880,44 @@ async function main() {
     assert.equal(sendReceipt?.to, `zr~${state.A.nodeId}~${state.A.sessionId}`)
     assert.equal(sendReceipt?.requestId, replyKey)
     assert.equal(sendReceipt?.state, 'accepted')
+    assert.equal(sendReceipt?.targetHostFingerprint, state.A.fingerprint)
     assert.equal(matchingRelays(logsB, deniedCreateText).length, 0)
     assert.equal(matchingRelays(logsB, deniedSendText).length, 0)
     assert.equal(matchingRelays(logsB, deniedWakeText).length, 0)
     assert.ok(originalB.has(state.B.coldSessionId), 'resume probe targets an existing persisted Session')
     assert.deepEqual(logsB.get(state.B.coldSessionId), originalB.get(state.B.coldSessionId), 'resume refusal does not write to the cold Session')
-    assert.deepEqual([...logsB.keys()].sort(), [...originalB.keys(), state.created.sessionId].sort(), 'denied create leaves no additional Session log')
-    await checkCard(B.page, 'received', createText)
-    await checkCard(B.page, 'sent', replyText, replyMessageId)
-    await checkCard(A.page, 'received', replyText)
+    const receivedOnB = await checkCard(B.page, 'received', createText)
+    const sentOnB = await checkCard(B.page, 'sent', replyText, replyMessageId)
+    const receivedOnA = await checkCard(A.page, 'received', replyText)
+    await Promise.all([receivedOnB, sentOnB, receivedOnA].map(assertPlainEndpoint))
     console.log(`PASS Core ${hosts[1].version}: two Hosts over private Zen (A=${state.A.hostname}, B=${state.B.hostname}), A creates B, B replies to the authenticated relay address`)
     console.log('PASS committed create/send ACK loss, stable retry identity, one durable insertion per operation, and claimed receipt')
-    console.log('PASS existing unauthorized Workspace and Session denied, resume-disabled Session stays offline and unchanged, native cards render')
+    console.log('PASS unshared send/receive cards stay plain while preserving titles, Inbox acceptance and the matching receipt')
+
+    await shareFixtureSession(A, state.A.sessionId)
+    const remoteA = `zr~${state.A.nodeId}~${state.A.sessionId}`
+    for (const card of [receivedOnB, sentOnB]) {
+      const link = card.getByRole('link').filter({ hasText: senderTitle })
+      await link.waitFor()
+      assert.match(await card.locator('.agent-msg-card-type').textContent(), /Fixture-A/)
+      await link.click()
+      await B.page.locator(`[data-conversation-session="${remoteA}"]`).waitFor()
+      await openSession(B.page, state.B.workspaceId, state.created.sessionId)
+    }
+    console.log('PASS sharing exposes the verified current title and opens the exact remote Session from sent and received cards')
+
+    await shareFixtureSession(B, state.created.sessionId)
+    const remoteB = `zr~${state.B.nodeId}~${state.created.sessionId}`
+    const linkToB = receivedOnA.getByRole('link')
+    await linkToB.click()
+    const remoteConversation = A.page.locator(`[data-conversation-session="${remoteB}"]`)
+    await remoteConversation.waitFor()
+    const remoteSent = remoteConversation.locator('.agent-msg-card[data-state="accepted"]').filter({ hasText: replyText.slice(0, 25) }).last()
+    await remoteSent.getByRole('link').filter({ hasText: senderTitle }).click()
+    await A.page.locator(`[data-conversation-session="${state.A.sessionId}"]`).waitFor()
+    console.log('PASS a card viewed on a remote history opens the authenticated destination as a native Session when local')
+
     if (composerTest !== undefined) {
-      await shareFixtureSession(B, state.created.sessionId)
       const hostDirectory = '/_dsh/zen-remote/client/session-hosts'
       await waitFor('Zen draft capability for B', async () => {
         const response = await A.page.request.get(new URL(hostDirectory, A.url).href)
@@ -871,10 +925,7 @@ async function main() {
         return result.value?.some(row => row.hostId === state.B.nodeId && row.state === 'online' && row.supportsCreateDraft === true)
       })
       await A.page.reload()
-      if (composerTest === '--composers') {
-        await shareFixtureSession(A, state.A.sessionId)
-        await checkCoreComposer(B.page, state)
-      }
+      if (composerTest === '--composers') await checkCoreComposer(B.page, state)
       await checkZenDraftComposer(A.page, state)
     }
     assert.deepEqual(failures, [])

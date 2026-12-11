@@ -34,7 +34,7 @@ Typical scenarios: an orchestrator Agent dispatching work to a developer Agent, 
 
 A speech bubble and blue stripe identify incoming messages. The sender name uses the current session title when available, then the title saved at delivery. Outgoing rows use a paper plane and show sending, inbox acceptance, or failure. The target resolves on the host that owns the current conversation. Its current directory title takes precedence over the title saved at delivery. If a message started a turn, the expanded incoming row explains that.
 
-Click the card's empty space or the chevron to expand or collapse it. Select a session name to open that session on the current host. Remote navigation uses the host's sharing permissions.
+Click the card's empty space or the chevron to expand or collapse it. Cross-Host cards use Zen to verify the session address and use the currently accessible directory for its title and link. Unshared or temporarily inaccessible sessions display the title recorded at delivery, with the address as a fallback. Outgoing cards report Inbox acceptance independently of navigation.
 
 Cross-session messages and native subagent messages share a card style. The collapsed header shows the first informative sentence and image count after the title. The type label appears on subagent messages only. Hover or focus a clipped preview to read the full short preview. Expand the card to read the full body, preview images, and view available delivery details. Older records without a body still show the available image count. The Client computes the preview directly.
 
