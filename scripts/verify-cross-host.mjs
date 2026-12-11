@@ -917,6 +917,40 @@ async function main() {
     await A.page.locator(`[data-conversation-session="${state.A.sessionId}"]`).waitFor()
     console.log('PASS a card viewed on a remote history opens the authenticated destination as a native Session when local')
 
+    if (composerTest === '--composers' && testExplicitModel) {
+      // C presents a session on B and inserts a target on A, as a Desktop with two mounted peers does.
+      const viewer = await prepareProfile(join(root, 'C'), 'C', installRoot, zenRoot, modelOrigin)
+      await viewer.config(false, { nodeId: state.B.nodeId, fingerprint: state.B.fingerprint })
+      const web = await bootWeb(viewer, { modelPort, gatewayPort: gateway.port })
+      webs.push(web)
+      const url = await web.url()
+      const page = await createPage(browser, url)
+      pages.push(page)
+      page.on('pageerror', error => pageErrors.push(error.message))
+      await openBrowser(page, url)
+      await joinPeer(page, url, gateway.invite)
+      await waitFor('C authenticates both mounted Hosts', async () => {
+        const response = await page.request.get(new URL('/_dsh/zen-remote/client/session-hosts', url).href)
+        const { value } = await response.json()
+        return [state.A.nodeId, state.B.nodeId].every(nodeId => value?.some(row =>
+          row.hostId === nodeId && row.peerNodeId === nodeId && row.state === 'online'))
+      })
+      await openSession(page, `zr~${state.B.nodeId}~${state.B.workspaceId}`, remoteB)
+      const editor = page.locator('[data-composer-input][contenteditable="true"]').first()
+      await editor.fill(`@${senderTitle}`)
+      await page.locator('[data-trigger-menu] [role="option"]').filter({ hasText: senderTitle }).click()
+      const chip = editor.locator('[data-composer-chip]').filter({ hasText: senderTitle })
+      await chip.waitFor()
+      assert.doesNotMatch(await chip.textContent(), /address unavailable/iu)
+      await editor.press('End')
+      await editor.press('Space')
+      await page.keyboard.insertText(mentionPrompt)
+      await editor.press('Enter')
+      await page.getByText(mentionDone, { exact: true }).waitFor()
+      assert.equal(state.mentionObserved, true)
+      console.log('PASS third Host opens a remote Composer and inserts the verified address of another remote Host')
+    }
+
     if (composerTest !== undefined) {
       const hostDirectory = '/_dsh/zen-remote/client/session-hosts'
       await waitFor('Zen draft capability for B', async () => {
