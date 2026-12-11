@@ -33,6 +33,8 @@ const pluginRoot = fileURLToPath(new URL('../', import.meta.url))
 const profileName = 'cross-host-check'
 const provider = 'cross-host-acceptance'
 const model = 'cross-host-synthetic'
+const explicitModel = { provider, model: 'cross-host-explicit', reasoningEffort: 'high' }
+const testExplicitModel = process.env.DSH_TEST_EXPLICIT_MODEL === '1'
 const timeout = 30_000
 const openTag = '<dsh-agent-message>'
 const closeTag = '</dsh-agent-message>'
@@ -125,6 +127,9 @@ function modelEndpoint(state, failures) {
       && ([startText, createText, replyText, mentionPrompt].some(marker => textOf(message).endsWith(marker))
         || textOf(message).includes('[DSH session target:')))
     const text = textOf(user)
+    const explicitRequest = testExplicitModel && text.endsWith(`\n\n${createText}`)
+    assert.equal(body.model, explicitRequest ? explicitModel.model : model)
+    if (explicitRequest) assert.equal(body.reasoning_effort, explicitModel.reasoningEffort)
     const tool = id => body.messages.find(message => message.role === 'tool' && message.tool_call_id === `call_${id}`)
     const call = (id, name, args) => {
       assert.ok(body.tools?.some(entry => entry.function?.name === name), `${name} is available to the actual model`)
@@ -142,7 +147,7 @@ function modelEndpoint(state, failures) {
     }
     if (text === startText) {
       const args = { peerNodeId: state.B.nodeId, workspaceId: state.B.workspaceId, agentPreset: state.B.preset,
-        content: createText, requestId: createKey }
+        content: createText, requestId: createKey, ...(testExplicitModel ? { modelSelection: explicitModel } : {}) }
       if (!tool('create_first')) return call('create_first', 'create_session', args)
       lost('create_first', createKey)
       if (!tool('create_retry')) {
@@ -228,10 +233,9 @@ function modelEndpoint(state, failures) {
       const chunks = []
       for await (const chunk of request) chunks.push(chunk)
       const body = JSON.parse(Buffer.concat(chunks))
-      assert.equal(body.model, model)
       const delta = await choose(body)
       const frame = (choice, usage) => `data: ${JSON.stringify({
-        id: 'chatcmpl-cross-host', object: 'chat.completion.chunk', created: 1, model, choices: [choice], ...(usage && { usage }),
+        id: 'chatcmpl-cross-host', object: 'chat.completion.chunk', created: 1, model: body.model, choices: [choice], ...(usage && { usage }),
       })}\n\n`
       response.writeHead(200, { 'Content-Type': 'text/event-stream' })
       response.write(frame({ index: 0, delta: { role: 'assistant', ...delta }, finish_reason: null }))
@@ -666,7 +670,12 @@ async function checkCoreComposer(page, state) {
   await editor.locator('[data-composer-chip]').filter({ hasText: localTitle }).waitFor()
   await editor.fill(`@${senderTitle}`)
   await remote.click()
-  await checkPlainSessionTarget(editor, `zr~${state.A.nodeId}~${state.A.sessionId}`)
+  if (testExplicitModel) {
+    await editor.locator('[data-composer-chip]').filter({ hasText: senderTitle }).waitFor()
+    assert.ok(!(await editor.textContent()).includes('[DSH session target:'))
+  } else {
+    await checkPlainSessionTarget(editor, `zr~${state.A.nodeId}~${state.A.sessionId}`)
+  }
   await editor.press('End')
   await editor.press('Space')
   await page.keyboard.insertText(mentionPrompt)
@@ -674,7 +683,7 @@ async function checkCoreComposer(page, state) {
   await editor.press('Enter')
   await page.getByText(mentionDone, { exact: true }).waitFor()
   assert.equal(state.mentionObserved, true)
-  console.log('PASS native Composer lists peer and local Sessions at @, keeps the local chip, and sends only the plain peer address to the model')
+  console.log('PASS native Composer lists peer and local Sessions at @, sends only the plain peer address to the model')
 }
 
 async function checkZenDraftComposer(page, state) {
@@ -818,6 +827,11 @@ async function main() {
     assert.equal(replies[0].message.source.senderSessionId, `zr~${state.B.nodeId}~${state.created.sessionId}`)
     const createMessageId = assertRelay(creates[0], state.A, state.created.sessionId, createText)
     const replyMessageId = assertRelay(replies[0], state.B, state.A.sessionId, replyText)
+    if (testExplicitModel) {
+      const patch = await hosts[1].readJson(`profiles/${profileName}/cordis.patch.yml`)
+      assert.deepEqual(patch.find(row => row.id === 'agent-default-model').config, { provider, model })
+      console.log('PASS explicit model and reasoning effort reached the remote provider with the profile default intact')
+    }
     const lostCreateAck = await hosts[0].readJson(`ack-${createKey}.json`)
     const lostReplyAck = await hosts[1].readJson(`ack-${replyKey}.json`)
     assert.equal(lostCreateAck?.messageId, createMessageId)

@@ -171,6 +171,10 @@ pnpm peers check
         fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         createWorkspaceIds: ["target-workspace"]
         createPresets: ["standard"]
+        createModels:
+          - provider: magpie
+            model: workbuddy/deepseek-v4.1-flash
+            reasoningEfforts: ["high"]
         sendSessionIds: ["target-session"]
         sendWorkspaceIds: []
         allowResume: false
@@ -178,6 +182,7 @@ pnpm peers check
 
 - 用 `list_session_hosts` 查可用 peer，再用 `list_session_targets` 查目标允许的工作区、preset 和会话。向指定会话投递优先使用 `sendSessionIds`。`sendWorkspaceIds` 会授权该工作区内的普通未归档会话。两项都留空时拒绝投递。`allowResume` 默认关闭。
 - `create_session` 可在当前 Host 或指定 peer 的工作区创建独立会话并发送首条文本任务。`send_agent_message` 继续接受本地 Session ID，也接受 `zr~<peerNodeId>~<sessionId>` 并以 `followup` 投递文本。回复使用 relay 提供的 `senderSessionId`。
+- 如需指定首轮模型，给 `create_session` 传入 `modelSelection: { provider, model, reasoningEffort? }`。`list_session_targets` 返回 `capabilities.createWithModel`，并在跨 Host 查询时返回接收端授予该 peer 的 `createModels`。`allowDefaultReasoning` 默认为 `false`，如需允许省略 `reasoningEffort`，应在对应的模型规则中显式启用。目标 Core 先校验并记录会话模型，再入箱首条任务。旧版对端继续支持省略模型的创建请求。显式模型请求在对端不支持时会报错。
 - 已有会话和新建会话的 Composer 均可用 `@` 查找本地会话与当前列表中可见的远端会话。选择同 Host 会话时插入原生会话引用。选择 Zen peer 会话时插入可用于投递的地址，选中这条地址本身不会读取对端历史。普通配对或缺少已确认路由的目标会标记为不可投递。
 - 创建和远端投递超时后，使用同一个 `requestId` 和同一组参数重试。`check_delivery` 查询远端回执时需要 `messageId`。已入箱和已认领均不能证明任务已完成。目标 Host 不可达时工具会报错，可以在链路恢复后用原 ID 重试。
 - 创建及投递的授权无需共享会话历史。若要让另一台机器在 Zen Remote 会话列表里看到这个会话，使用 Zen Remote 的单会话分享功能。

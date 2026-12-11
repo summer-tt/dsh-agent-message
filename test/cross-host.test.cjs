@@ -1,5 +1,8 @@
 const assert = require('node:assert/strict')
 const { test } = require('node:test')
+const { mkdtemp, rm } = require('node:fs/promises')
+const { tmpdir } = require('node:os')
+const { join } = require('node:path')
 const { createCrossHostHandlers } = require('../lib/cross-host.js')
 
 const peerNodeId = 'abababab'
@@ -8,7 +11,7 @@ const sender = { senderSessionId: 'session-sender', senderTitle: 'Sender' }
 const sendPayload = { ...sender, requestId: 'request-1', targetSessionId: 'session-target', content: 'Please run the task.' }
 const createPayload = { ...sender, requestId: 'create-1', workspaceId: 'workspace-a', content: 'Please run the first task.' }
 
-function makeHost() {
+function makeHost(profileDir) {
   const live = new Map()
   const sessions = new Map()
   const workspaces = new Map()
@@ -71,6 +74,8 @@ function makeHost() {
   addWorkspace('workspace-private', '/workspace/private')
   addSession('session-target')
   const services = {
+    profileContext: profileDir === undefined ? undefined : { dir: profileDir },
+    zenRemote: { agentSessions: { supportsCreateWithModel: true } },
     workspaceRegistry: { archivedSessionIds, list: () => [...workspaces.values()], get: (id) => workspaces.get(id) },
     agentPresets: {
       defaultId: 'standard',
@@ -90,6 +95,21 @@ function makeHost() {
         if (sessions.has(sessionId)) return { sessionId: 'core-minted-extra-session' }
         const workspace = workspaces.get(workspaceId)
         addSession(sessionId, { cwd: workspace.path, preset: agentPreset })
+        await workspace.attachSession(sessionId)
+        return { sessionId, agentPreset }
+      },
+      async validateInitialModelSelection(selection) {
+        if (controls.modelUnavailable) throw new Error('model unavailable')
+        return selection
+      },
+      async createWithInitialModel({ sessionId, workspaceId, agentPreset, initialModelSelection }) {
+        counters.create++
+        assert.ok(!sessions.has(sessionId))
+        const workspace = workspaces.get(workspaceId)
+        addSession(sessionId, { cwd: workspace.path, preset: agentPreset })
+        const event = { seq: 0, type: 'model/selection', data: initialModelSelection }
+        sessions.get(sessionId).events.push(structuredClone(event))
+        live.get(sessionId).session.events.push(event)
         await workspace.attachSession(sessionId)
         return { sessionId, agentPreset }
       },
@@ -320,4 +340,54 @@ test('list returns granted workspaces, presets and ordinary visible sessions onl
   assert.deepEqual(host.counters.titleReads, ['session-target', 'session-offline', 'session-exact'])
   assert.deepEqual((await host.local('list', {})).presets, ['standard', 'restricted'])
   assert.equal(host.counters.resolve, 0)
+})
+
+const explicitModel = { provider: 'magpie', model: 'workbuddy/deepseek-v4.1-flash', reasoningEffort: 'high' }
+
+async function modelHost(t) {
+  const profile = await mkdtemp(join(tmpdir(), 'agent-message-model-create-'))
+  t.after(() => rm(profile, { recursive: true, force: true }))
+  const host = makeHost(profile)
+  host.allowed.createModels = [{ provider: explicitModel.provider, model: explicitModel.model, reasoningEfforts: ['high', 'medium'] }]
+  return host
+}
+
+test('explicit model creation requires receiver support, an exact peer grant, and a valid model', async t => {
+  const payload = { ...createPayload, modelSelection: explicitModel }
+  assert.equal((await makeHost().remote('createWithModel', payload)).code, 'UNSUPPORTED')
+  const host = await modelHost(t)
+  assert.equal((await host.remote('list', {})).capabilities.createWithModel, true)
+  assert.equal((await host.remote('create', payload)).code, 'INVALID_REQUEST')
+  assert.equal((await host.remote('createWithModel', { ...payload, modelSelection: { ...explicitModel, reasoningEffort: undefined } })).code, 'FORBIDDEN')
+  assert.equal((await host.remote('createWithModel', { ...payload, modelSelection: { ...explicitModel, reasoningEffort: 'low' } })).code, 'FORBIDDEN')
+  host.controls.modelUnavailable = true
+  assert.equal((await host.remote('createWithModel', payload)).code, 'MODEL_UNAVAILABLE')
+  assert.equal(host.counters.create, 0)
+  assert.equal(host.counters.enqueue, 0)
+})
+
+test('a partial explicit create retains its model claim and a durable ACK never reselects the model', async t => {
+  const host = await modelHost(t)
+  const payload = { ...createPayload, modelSelection: explicitModel }
+  const different = { ...payload, modelSelection: { ...explicitModel, reasoningEffort: 'medium' } }
+  host.controls.failAttach = true
+  assert.equal((await host.remote('createWithModel', payload)).code, 'CREATE_FAILED')
+  host.restart()
+  host.controls.failAttach = false
+  assert.equal((await host.remote('createWithModel', different)).code, 'REQUEST_CONFLICT')
+  assert.equal((await host.remote('create', createPayload)).code, 'REQUEST_CONFLICT')
+  const created = await host.remote('createWithModel', payload)
+  assert.equal(created.ok, true)
+  const stored = host.sessions.get(created.sessionId)
+  assert.deepEqual(stored.events[0].data, explicitModel)
+  assert.equal(stored.events[1].type, 'agent/inbox/spliced')
+  stored.events.push({ seq: 2, type: 'model/selection', data: different.modelSelection })
+  host.restart()
+  host.controls.modelUnavailable = true
+  host.services.agentPresets.defaultId = 'restricted'
+  assert.deepEqual(await host.remote('createWithModel', payload), created)
+  assert.equal((await host.remote('createWithModel', different)).code, 'REQUEST_CONFLICT')
+  assert.equal(host.counters.create, 1)
+  assert.equal(host.counters.enqueue, 1)
+  assert.deepEqual(stored.events.at(-1).data, different.modelSelection)
 })

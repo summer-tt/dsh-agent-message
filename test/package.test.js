@@ -9,6 +9,7 @@ const expectedFiles = [
   'cordis.patch.yml',
   'docs/assets/message-header-navigation.jpg',
   'lib/client.js',
+  'lib/create-reservations.js',
   'lib/cross-host.js',
   'lib/index.js',
   'lib/relay-images.js',
