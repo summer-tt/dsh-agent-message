@@ -3,6 +3,7 @@ const { test } = require('node:test')
 const { mkdtemp, rm } = require('node:fs/promises')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
+const { createReservations } = require('../lib/create-reservations.js')
 const { createCrossHostHandlers } = require('../lib/cross-host.js')
 
 const peerNodeId = 'abababab'
@@ -508,8 +509,13 @@ for (const profile of [false, true]) {
     }
     assert.equal((await host.remote('create', createPayload, { signal: controller.signal })).code, 'CANCELED')
     assert.equal(host.counters.enqueue, 0)
-    if (profile) host.services.sessionPersistence = { ...host.services.sessionPersistence }
-    host.restart()
+    if (profile) {
+      host.services.sessionPersistence = { ...host.services.sessionPersistence }
+      host.restart()
+    } else {
+      // Reload the target while keeping the same plugin instance.
+      host.live.clear()
+    }
     assert.equal((await host.remote('create', { ...createPayload, content: 'changed' })).code, 'REQUEST_CONFLICT')
     assert.equal(host.counters.enqueue, 0)
     const retry = await host.remote('create', createPayload)
@@ -531,4 +537,17 @@ test('legacy ordinary creates can retry without a reservation, including after a
   assert.equal((await host.remote('create', { ...createPayload, content: 'changed' })).code, 'REQUEST_CONFLICT')
   assert.equal(host.counters.create, 0)
   assert.equal(host.counters.enqueue, 1)
+})
+
+test('profileless reservations belong to one instance even when sharing persistence', async () => {
+  const service = {}
+  const ctx = { get: name => name === 'sessionPersistence' ? service : undefined }
+  const first = createReservations(ctx)
+  const second = createReservations(ctx)
+  const claim = { digest: 'a'.repeat(64), workspacePath: '/workspace/a' }
+  await first.claim('same', claim)
+  assert.deepEqual(await first.read('same'), claim)
+  assert.equal(await second.read('same'), undefined)
+  first.forgetTransient('same')
+  assert.equal(await first.read('same'), undefined)
 })
