@@ -144,7 +144,7 @@ Harness 是以下事实的唯一 Owner：
 
 插件不得直接追加核心 Inbox 事件，不得调用私有 wake 方法，也不得维护第二份 pending mailbox。
 
-回执只归属于发出消息的调用会话。批量查询按发送方和目标筛选内存记账。本地和跨 Host 查询都重放完整的 `next-turn` 和 `next-step` 队列，保留继承消息占据的位置。只有目标会话自有的插入事件可以证明归属，还须核对 relay 来源。在线读取 `Session.snapshotEvents()`，离线读取逻辑会话快照，跨 Host 回执使用持久日志。以 `inheritedEventCount` 区分自有事件，旧合同兼容 `header.seedLength`。继承边界无法判定时明确报错。
+回执只归属于发出消息的调用会话。批量查询按发送方和目标筛选内存记账。本地和跨 Host 查询都重放完整的 `next-turn` 和 `next-step` 队列，保留继承消息占据的位置。以消息首次插入的位置判断归属。Core 重排队列时会把整段消息重新插入，继承消息仍归属于父会话。只有目标会话自有的首次插入事件可以证明归属，还须核对 relay 来源。在线读取 `Session.snapshotEvents()`，离线读取逻辑会话快照，跨 Host 回执使用持久日志。以 `inheritedEventCount` 区分自有事件，旧合同兼容 `header.seedLength`。继承边界无法判定时明确报错。
 
 ## 5. Harness 原生 `@` Session Reference 语义
 
@@ -247,7 +247,8 @@ stateDiagram-v2
 - Core 管理 `resolveAgent()` 返回的 Agent。插件卸载时不得释放这些 Agent。
 - 仅当旧版宿主缺少 `resolveAgent()` 时，本地投递才回退到 `agents.resume()`。插件复用自己恢复的 handle，收到 `agent/disposed` 时淘汰，在卸载时释放，禁止在 idle 时释放。
 - 卸载期间停止新的投递。Zen 提供 `request.signal` 时，取消排队中的请求，并在恢复或创建结束后复查取消状态。
-- 已入箱的消息继续持久化并回读校验。对同一目标的写入保持串行，重试使用原 `requestId` 和参数。
+- 已入箱的消息继续持久化并回读校验。插件和 Zen 注册各自等待已接纳的请求结束，再完成卸载。对同一目标的写入保持串行，重试使用原 `requestId` 和参数。
+- 调用 Core 创建会话前，先按确定性的会话 ID 保存请求摘要、preset 和工作区路径。未配置 profile 时，未完成的普通创建请求只在当前持久化服务的生命周期内保留摘要。无预留的旧版普通会话仍可按原规则重试。
 - 正常通信必须保持 Session 在侧边栏、`@` 列表和 Harness store 中可见。
 
 插件不得归档、取消归档、改标题或删除目标 Session。一次消息只改变目标 Inbox 和正常运行状态。

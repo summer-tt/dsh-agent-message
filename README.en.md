@@ -167,6 +167,7 @@ pnpm peers check
 - Core selects the model on resume. The legacy `agents.resume()` fallback uses the default model. A failed resume leaves the target Inbox unchanged.
 - A query without `messageId` filters the current process's 1000 most recent sends (FIFO eviction) to messages the calling session sent to the target. After a restart, a lookup by known `messageId` returns the persisted receipt state. The `sentAt` and `mode` fields come from in-process bookkeeping.
 - Cross-Host delivery supports text with `followup` on a Zen peer network. Each receiving Host grants access to the peer’s full public-key fingerprint and explicitly selects allowed workspaces, presets, or sessions. See the [cross-Host configuration example](./README.md#跨-host-创建和投递). After cancellation or timeout, retry creation or delivery with the same `requestId` and arguments. Cancellation stops queued requests. Sessions already created remain available, and accepted messages still undergo persistence verification.
+- Before creating a session, the receiving Host records a request digest in its profile. Retrying with different content returns `REQUEST_CONFLICT` even before the first message enters the Inbox. Hosts without a profile can verify unfinished requests only while the same persistence service is available. Older empty sessions without a digest can still resume on retry.
 
 ## License
 

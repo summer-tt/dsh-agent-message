@@ -1555,3 +1555,72 @@ test('只提供 ownEvents 的旧宿主支持无继承日志，缺少分叉完整
   session.inheritedEventCount = 1
   await assert.rejects(check(), /继承边界/)
 })
+
+test('Core 重排用户消息时重新插入的旧版 relay 仍归属父会话', async () => {
+  const agent = liveAgent('sender')
+  const parent = [{ id: 'U1' }, relayMessage('A', agent.id), { id: 'U2' }]
+  const inherited = [spliced('next-turn', parent)]
+  const own = [spliced('next-turn', structuredClone([parent[1], parent[2], parent[0]]), 3)]
+  const session = makeSession({ inherited, own })
+  const fork = liveAgent('fork', 'fork', session)
+  const { tools, agentMap } = setup({ agents: [agent, fork], services: { sessionQuery: {
+    readSession: async () => ({ session: fork.session.header, inheritedEventCount: 1, events: session.snapshotEvents() }),
+  } } })
+  const check = async () => (await tools.get('check_delivery').execute({ to: fork.id, messageId: 'A' }, { agent })).entries[0].state
+  assert.equal(await check(), 'unknown')
+  session.append(spliced('next-turn', [], 1))
+  assert.equal(await check(), 'unknown')
+  agentMap.delete(fork.id)
+  assert.equal(await check(), 'unknown')
+})
+
+test('卸载停止接纳远端请求，等待已入箱消息完成 flush、回读与关闭', async () => {
+  const peerNodeId = 'abcdabcd'
+  const peerFingerprint = peerNodeId.repeat(8)
+  const target = liveAgent('target')
+  target.session.header.id = target.id
+  let handle
+  let closed = false
+  let disposed = false
+  const flushing = Promise.withResolvers()
+  const flushed = Promise.withResolvers()
+  const reading = Promise.withResolvers()
+  const read = Promise.withResolvers()
+  target.followup = message => target.session.append({ seq: 0, ...spliced('next-turn', [message]) })
+  const harness = setup({
+    agents: [target],
+    config: { crossHostGrants: [{ nodeId: peerNodeId, fingerprint: peerFingerprint, sendSessionIds: [target.id] }] },
+    services: {
+      zenRemote: { agentSessions: { register(fn) { handle = fn; return () => { handle = undefined } } } },
+      workspaceRegistry: { list: () => [], archivedSessionIds: [] },
+      sessions: { async flush() { flushing.resolve(); return flushed.promise } },
+      sessionPersistence: { async open() {
+        assert.equal(disposed, false)
+        return {
+          inheritedEventCount: 0,
+          async read() { reading.resolve(); await read.promise; return { events: target.session.snapshotEvents() } },
+          async close() { closed = true },
+        }
+      } },
+    },
+  })
+  const request = { operation: 'send', peerNodeId, peerFingerprint, payload: {
+    requestId: 'r', senderSessionId: 'sender', senderTitle: 'sender', content: 'one', targetSessionId: target.id,
+  } }
+  const registered = handle
+  const result = handle(request)
+  await flushing.promise
+  const disposing = harness.dispose().then(() => { disposed = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(handle, undefined)
+  assert.equal(disposed, false)
+  assert.equal((await registered(request)).code, 'CANCELED')
+  flushed.resolve(true)
+  await reading.promise
+  assert.equal(disposed, false)
+  read.resolve()
+  await disposing
+  assert.equal(closed, true)
+  assert.equal((await result).code, 'CANCELED')
+  assert.equal(target.session.ownEvents().length, 1)
+})

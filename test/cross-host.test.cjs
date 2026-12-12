@@ -495,22 +495,40 @@ test('query and storage receive the request signal and an aborted read closes it
   assert.equal(closed, true)
 })
 
-test('canceled ordinary creation resumes the same empty session on retry', async () => {
-  const host = makeHost()
-  const controller = new AbortController()
-  const core = host.services.sessionController
-  const create = core.create
-  core.create = async args => {
-    const result = await create(args)
-    controller.abort()
-    return result
-  }
-  assert.equal((await host.remote('create', createPayload, { signal: controller.signal })).code, 'CANCELED')
-  assert.equal(host.counters.enqueue, 0)
+for (const profile of [false, true]) {
+  test(`ordinary create binds the payload before cancellation (profile=${profile})`, async t => {
+    const host = profile ? await modelHost(t) : makeHost()
+    const controller = new AbortController()
+    const core = host.services.sessionController
+    const create = core.create
+    core.create = async args => {
+      const result = await create(args)
+      controller.abort()
+      return result
+    }
+    assert.equal((await host.remote('create', createPayload, { signal: controller.signal })).code, 'CANCELED')
+    assert.equal(host.counters.enqueue, 0)
+    if (profile) host.services.sessionPersistence = { ...host.services.sessionPersistence }
+    host.restart()
+    assert.equal((await host.remote('create', { ...createPayload, content: 'changed' })).code, 'REQUEST_CONFLICT')
+    assert.equal(host.counters.enqueue, 0)
+    const retry = await host.remote('create', createPayload)
+    assert.equal(retry.ok, true)
+    assert.deepEqual(await host.remote('create', createPayload), retry)
+    assert.equal(host.counters.create, 1)
+    assert.equal(host.counters.enqueue, 1)
+  })
+}
+
+test('legacy ordinary creates can retry without a reservation, including after a partial attach', async t => {
+  const legacy = makeHost()
+  const created = await legacy.remote('create', createPayload)
+  const host = await modelHost(t)
+  host.addSession(created.sessionId, { loaded: false })
+  assert.deepEqual(await host.remote('create', createPayload), created)
   host.restart()
-  const retry = await host.remote('create', createPayload)
-  assert.equal(retry.ok, true)
-  assert.deepEqual(await host.remote('create', createPayload), retry)
-  assert.equal(host.counters.create, 1)
+  assert.deepEqual(await host.remote('create', createPayload), created)
+  assert.equal((await host.remote('create', { ...createPayload, content: 'changed' })).code, 'REQUEST_CONFLICT')
+  assert.equal(host.counters.create, 0)
   assert.equal(host.counters.enqueue, 1)
 })

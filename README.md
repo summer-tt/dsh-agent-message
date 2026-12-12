@@ -185,6 +185,7 @@ pnpm peers check
 - 如需指定首轮模型，给 `create_session` 传入 `modelSelection: { provider, model, reasoningEffort? }`。`list_session_targets` 返回 `capabilities.createWithModel`，并在跨 Host 查询时返回接收端授予该 peer 的 `createModels`。`allowDefaultReasoning` 默认为 `false`，如需允许省略 `reasoningEffort`，应在对应的模型规则中显式启用。目标 Core 先校验并记录会话模型，再入箱首条任务。旧版对端继续支持省略模型的创建请求。显式模型请求在对端不支持时会报错。
 - 已有会话和新建会话的 Composer 均可用 `@` 查找本地会话与当前列表中可见的远端会话。选择同 Host 会话时插入原生会话引用。选择 Zen peer 会话时插入可用于投递的地址，选中这条地址本身不会读取对端历史。普通配对或缺少已确认路由的目标会标记为不可投递。
 - 创建和远端投递超时或取消后，使用同一个 `requestId` 和同一组参数重试。取消会停止尚未开始的投递。已创建的会话会保留，已入箱的消息仍会完成持久化校验。`check_delivery` 查询远端回执时需要 `messageId`。已入箱和已认领均不能证明任务已完成。
+- 新建会话前，接收端会在 profile 中保存请求摘要。即使首条消息尚未入箱，重试时改动正文也会返回 `REQUEST_CONFLICT`。没有 profile 的宿主只能在当前持久化服务存续期间核对未完成请求。旧版留下的空会话没有摘要，仍允许按原请求恢复。
 - 创建及投递的授权无需共享会话历史。若要让另一台机器在 Zen Remote 会话列表里看到这个会话，使用 Zen Remote 的单会话分享功能。
 
 ## 限制
