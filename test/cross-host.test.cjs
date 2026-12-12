@@ -391,3 +391,126 @@ test('a partial explicit create retains its model claim and a durable ACK never 
   assert.equal(host.counters.enqueue, 1)
   assert.deepEqual(stored.events.at(-1).data, different.modelSelection)
 })
+
+test('removing only the inherited message leaves the own delivery pending across restart', async () => {
+  const host = makeHost()
+  const parent = await host.remote('send', sendPayload)
+  const targetSessionId = 'fork'
+  host.allowed.sendSessionIds.push(targetSessionId)
+  const fork = host.addSession(targetSessionId, { inherited: host.sessions.get(sendPayload.targetSessionId).events })
+  const own = await host.remote('send', { ...sendPayload, targetSessionId })
+  fork.splice(0, 1, [], 'canceled')
+  await host.services.sessions.flush(fork.session)
+  host.restart()
+  const receipt = messageId => host.remote('delivery', { ...sender, targetSessionId, messageId })
+  assert.equal((await receipt(parent.messageId)).state, 'unknown')
+  assert.equal((await receipt(own.messageId)).state, 'pending')
+})
+
+test('pre-aborted requests perform no work and cancellation during Core resume stops admission', async () => {
+  const host = makeHost()
+  host.restart()
+  host.allowed.allowResume = true
+  for (const [operation, payload] of [['list', {}], ['create', createPayload], ['send', sendPayload], ['delivery', { ...sendPayload, messageId: 'm' }]]) {
+    assert.equal((await host.remote(operation, payload, { signal: AbortSignal.abort() })).code, 'CANCELED')
+  }
+  assert.equal(host.counters.create + host.counters.open + host.counters.resolve, 0)
+  const controller = new AbortController()
+  host.controls.beforeResolve = () => controller.abort()
+  assert.equal((await host.remote('send', sendPayload, { signal: controller.signal })).code, 'CANCELED')
+  assert.equal(host.counters.enqueue + host.counters.reserve, 0)
+  assert.equal((await host.remote('send', sendPayload)).ok, true)
+})
+
+test('aborting a waiter releases it immediately without bypassing the writer or interrupting flush', async () => {
+  const host = makeHost()
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  host.controls.beforeFlush = () => { entered.resolve(); return release.promise }
+  const writer = new AbortController()
+  const pending = host.remote('send', sendPayload, { signal: writer.signal })
+  await entered.promise
+  writer.abort()
+  const waiter = new AbortController()
+  const canceled = host.remote('send', { ...sendPayload, requestId: 'unused' }, { signal: waiter.signal })
+  const retry = host.remote('send', sendPayload)
+  waiter.abort()
+  assert.equal((await canceled).code, 'CANCELED')
+  assert.equal(host.counters.flush, 1)
+  release.resolve()
+  assert.equal((await pending).code, 'CANCELED')
+  assert.equal((await retry).ok, true)
+  assert.equal(host.counters.enqueue, 1)
+  assert.equal(host.counters.reserve, 1)
+  host.restart()
+  assert.equal((await host.remote('send', sendPayload)).ok, true)
+  assert.equal((await host.remote('send', { ...sendPayload, content: 'changed' })).code, 'REQUEST_CONFLICT')
+})
+
+test('aborting after Core creates a session preserves the model reservation and supports one retry', async t => {
+  const host = await modelHost(t)
+  const controller = new AbortController()
+  const core = host.services.sessionController
+  const create = core.createWithInitialModel
+  core.createWithInitialModel = async args => {
+    const result = await create(args)
+    controller.abort()
+    return result
+  }
+  const payload = { ...createPayload, modelSelection: explicitModel }
+  assert.equal((await host.remote('createWithModel', payload, { signal: controller.signal })).code, 'CANCELED')
+  assert.equal(host.counters.enqueue, 0)
+  host.restart()
+  assert.equal((await host.remote('createWithModel', { ...payload, content: 'changed' })).code, 'REQUEST_CONFLICT')
+  assert.equal((await host.remote('createWithModel', payload)).ok, true)
+  assert.equal(host.counters.create, 1)
+  assert.equal(host.counters.enqueue, 1)
+})
+
+test('query and storage receive the request signal and an aborted read closes its handle', async () => {
+  const host = makeHost()
+  const controller = new AbortController()
+  const { signal } = controller
+  const query = host.services.sessionQuery
+  const list = query.listSessions
+  query.listSessions = async actual => { assert.equal(actual, signal); return list() }
+  query.readTitleSnapshots = async (_, actual) => { assert.equal(actual, signal); return [] }
+  assert.equal((await host.remote('list', {}, { signal })).ok, true)
+  const persistence = host.services.sessionPersistence
+  const open = persistence.open
+  let closed = false
+  persistence.open = async (id, access, options) => {
+    assert.equal(options.signal, signal)
+    const handle = await open(id, access)
+    handle.close = async () => { closed = true }
+    handle.read = async (_offset, _length, options) => {
+      assert.equal(options.signal, signal)
+      controller.abort()
+      return { events: [] }
+    }
+    return handle
+  }
+  const payload = { ...sendPayload, messageId: 'm' }
+  assert.equal((await host.remote('delivery', payload, { signal })).code, 'CANCELED')
+  assert.equal(closed, true)
+})
+
+test('canceled ordinary creation resumes the same empty session on retry', async () => {
+  const host = makeHost()
+  const controller = new AbortController()
+  const core = host.services.sessionController
+  const create = core.create
+  core.create = async args => {
+    const result = await create(args)
+    controller.abort()
+    return result
+  }
+  assert.equal((await host.remote('create', createPayload, { signal: controller.signal })).code, 'CANCELED')
+  assert.equal(host.counters.enqueue, 0)
+  host.restart()
+  const retry = await host.remote('create', createPayload)
+  assert.equal(retry.ok, true)
+  assert.deepEqual(await host.remote('create', createPayload), retry)
+  assert.equal(host.counters.create, 1)
+  assert.equal(host.counters.enqueue, 1)
+})

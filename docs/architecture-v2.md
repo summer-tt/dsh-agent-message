@@ -144,7 +144,7 @@ Harness 是以下事实的唯一 Owner：
 
 插件不得直接追加核心 Inbox 事件，不得调用私有 wake 方法，也不得维护第二份 pending mailbox。
 
-回执只归属于发出消息的调用会话。批量查询按发送方和目标筛选内存记账，Inbox 重放按持久 relay 来源核对归属。只折叠目标 Session **自有**的 Inbox 事件，在线与离线共用一条规则。继承边界取自宿主公开信息：在线为 `Session.ownEvents()`，离线为 `SessionLogSnapshot.inheritedEventCount`，旧合同为 `header.seedLength`。分叉继承的父会话历史属于父会话，不得计入分叉回执；宿主声明存在分叉却没有可判定边界时返回受控错误，不静默按「无继承历史」折叠，也不伪装成 `unknown`。
+回执只归属于发出消息的调用会话。批量查询按发送方和目标筛选内存记账。本地和跨 Host 查询都重放完整的 `next-turn` 和 `next-step` 队列，保留继承消息占据的位置。只有目标会话自有的插入事件可以证明归属，还须核对 relay 来源。在线读取 `Session.snapshotEvents()`，离线读取逻辑会话快照，跨 Host 回执使用持久日志。以 `inheritedEventCount` 区分自有事件，旧合同兼容 `header.seedLength`。继承边界无法判定时明确报错。
 
 ## 5. Harness 原生 `@` Session Reference 语义
 
@@ -236,18 +236,18 @@ stateDiagram-v2
 当目标未加载时：
 
 1. 通过 `sessionQuery.observeSession()` 读取一份逻辑会话观察，确认目标存在且可通信；该接口同时给出会话头、精确继承边界与事件，且能读取分叉会话。宿主未提供它时才回退到 `readSession()`——当前宿主上 `readSession()` 对分叉会话会因「种子必须等于继承前缀」直接抛错；
-2. 调用公开 `agents.resume()`；
-3. 持有返回的 `AgentHandle`；
-4. 调用 `handle.agent.followup(message)`；
+2. 调用 `sessionController.resolveAgent()`，由 Core 合并并发恢复请求。
+3. 复查 `agents.get(sessionId)` 仍指向同一 Agent，确认目标未归档且允许接收消息。
+4. 调用 `agent.followup(message)`。
 5. 目标完成后保持 Harness 中正常的 idle loaded 状态；
 6. 后续消息优先通过 `agents.get(sessionId)` 复用它。
 
 ### 8.2 生命周期约束
 
-- **不得因为一次消息完成就在 idle 时 dispose；**
-- 插件恢复的 handle 在正常运行期间保留并复用；
-- handle 的最终清理绑定插件/Harness 生命周期，而不是某条消息生命周期；
-- Harness `agents` Registry 始终是运行态真相源；并发恢复时复用已存在的 Agent，收到 `agent/disposed` 时淘汰旧 handle；
+- Core 管理 `resolveAgent()` 返回的 Agent。插件卸载时不得释放这些 Agent。
+- 仅当旧版宿主缺少 `resolveAgent()` 时，本地投递才回退到 `agents.resume()`。插件复用自己恢复的 handle，收到 `agent/disposed` 时淘汰，在卸载时释放，禁止在 idle 时释放。
+- 卸载期间停止新的投递。Zen 提供 `request.signal` 时，取消排队中的请求，并在恢复或创建结束后复查取消状态。
+- 已入箱的消息继续持久化并回读校验。对同一目标的写入保持串行，重试使用原 `requestId` 和参数。
 - 正常通信必须保持 Session 在侧边栏、`@` 列表和 Harness store 中可见。
 
 插件不得归档、取消归档、改标题或删除目标 Session。一次消息只改变目标 Inbox 和正常运行状态。
@@ -328,7 +328,7 @@ Host 端插件配置使用 Cordis `Config` 的 `.volatile()` 字段。Harness se
 11. B 不发送 transport ack，只有正文要求时才回传业务内容；
 12. B 的回复不会自动触发 A 再向 B 发消息；
 13. `claimed`、idle 和普通 assistant 输出都不等于业务完成；
-14. cold send 只走公开 `resume + followup`；
+14. 离线目标通过公开恢复接口加载后只接受 `followup`。
 15. cold Session 完成后保持正常可见，不因 idle dispose 从侧边栏或 `@` 消失；
 16. 插件不修改归档、标题、血缘和其他 Session 产品属性；
 17. Client DOM 美化失效时，消息投递、来源和权限仍然正确；

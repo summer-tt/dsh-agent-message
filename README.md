@@ -13,7 +13,7 @@
 在 DeepSeek Harness 里，一个进程会同时挂着多个 Agent 会话。本插件提供会话查找、投递、选图和回执工具，让它们能互相发消息：
 
 - 发消息前，先**列出所有可发送的独立会话**（未归档、排除真实子代理，含离线未打开的），按标题找到目标；
-- 找到后，**把消息投递到目标会话**——普通消息统一进入独立的新 turn；目标离线（进程重启后还没打开）时，插件通过 Harness 公开接口恢复会话、投递，并保持加载供后续通信，插件卸载时再释放 handle；
+- 找到后，**把消息投递到目标会话**。目标离线时，由 Harness 恢复会话，消息进入独立的新 turn。
 - 需要时，可以**按需查询**某条消息的送达状态（排队中/已认领/被丢弃/未知），并单独查看目标是否正在运行，供监督场景使用。
 
 典型场景：编排者 Agent 给开发 Agent 派活、两个 Agent 协作接力、主会话给测试会话发指令、监督者 Agent 盯梢多个 worker。
@@ -111,13 +111,13 @@ Agent 会用 bash 执行这条命令，装完自动挂载、所有会话立即�
 
 - **默认在线投递**。Host 通过 `agents` 注册表查询目标。目标正在运行时调用 `steer()`，在最近可处理的步骤边界介入。目标空闲时调用 `followup()`，排入独立的新 turn。
 - **显式选择模式**。要求排入独立的新 turn 时指定 `followup`。只补充下一步上下文时指定 `inject`。已加载的目标可以使用 `steer`，只有运行中的目标可以使用 `inject`。离线目标只支持 `followup`。
-- **离线普通消息**：先由 `sessionQuery.observeSession()` 读取同一份逻辑会话快照并校验目标，再通过公开 `agents.resume()` 恢复、调用 `followup()`；插件持有并复用恢复得到的 handle，目标回到 idle 后仍保持加载，只在插件卸载时释放。恢复失败直接返回失败，不伪造核心 Inbox 事件作为留言。
+- **离线普通消息**。插件通过 `sessionQuery.observeSession()` 校验目标，再调用 `sessionController.resolveAgent()`。Core 合并并发恢复请求并管理 Agent 的生命周期。插件在 `followup()` 前复查目标是否仍已加载、未归档且允许接收消息。仅当旧版宿主缺少该接口时，本地投递才使用 `agents.resume()`，并在插件卸载时释放自己持有的 handle。
 
 会话枚举、批量标题和离线日志读取分别使用 Harness 的 `sessionQuery.listSessions()`、`readTitleSnapshots()` 与 `observeSession()`。`SessionId` 是唯一地址；`parentSession` 只记录分叉血缘，只有 `origin: subagent` 才会被识别为真实子代理。插件不直接扫描 `sessionPersistence` 重建另一份会话目录。选择 `observeSession()` 是因为它同时给出会话头、精确继承边界与事件，且能读取分叉会话；旧的 `readSession()` 在当前宿主上对分叉会话会直接抛错（种子必须等于继承前缀），仅作为宿主未提供前者时的回退。
 
 `send_agent_message` 成功把原生消息提交给目标 Inbox 后立即返回 `accepted` 和该消息的原生 `messageId`；精简工具结果和完整工具卡片都会显示可选择复制的 `messageId`，完整结果同时保留在工具呈现元数据中。`check_delivery` 根据 Inbox 事件按需返回 `pending`（仍在排队）、`claimed`（已被某轮认领）、`discarded`（被取消）或 `unknown`。`claimed` 只是传输证据，不表示已读、回复或任务完成。接纳前失败由 Harness 工具错误表示，不写入目标 Inbox。目标是否正在运行通过独立的 `targetRuntimeStatus` 返回，不把 Agent 的整体运行状态误当成某条消息正在处理。指定 `messageId` 时可从目标现有 Inbox 日志恢复状态，因此进程重启后仍可查询。
 
-回执归属只统计本会话发出、且能从目标会话**自有** Inbox 事件确认来源的 relay。来源无法核验或属于其他会话时，按 ID 查询返回 `unknown`。在线与离线使用同一条规则。分叉会话继承的父会话历史属于父会话：父会话收到的消息被认领或丢弃，不会出现在分叉的回执里；向分叉新发送的消息仍可正常查询。边界取自宿主公开的继承信息（在线为 `Session.ownEvents()`，离线为 `SessionLogSnapshot.inheritedEventCount`，旧版合同为 `header.seedLength`）。宿主既声明存在分叉、又无法给出可判定边界时，查询返回明确的受控错误，不静默按「没有继承历史」折叠，也不伪装成 `unknown`。
+本地和跨 Host 查询都按完整 Inbox 历史重放队列位置。只有目标会话**自有**的插入事件可以证明消息归属，来源不符或仅从父会话继承的消息返回 `unknown`。例如，分叉继承消息 A 后又收到 B，移除 A 时 B 仍在排队。在线查询使用 `Session.snapshotEvents()`，离线查询使用会话快照。两者都按 `inheritedEventCount` 区分自有事件，兼容旧版 `header.seedLength`。无法确定继承边界时，查询会明确报错。
 
 所有跨会话消息都由 Harness `createUserMessage()` 创建，`UserMessage.id` 是唯一消息身份。`source.kind` 固定为 `dsh-agent-message`，`form` 固定为 `relay`，并携带协议版本、发送/目标 Session 和显示标题。由于当前 Harness 不会把自定义 source 字段展开给模型，Host 还会在正文首行写入只含 `senderSessionId` 的最小 `<dsh-agent-message>` 协议头；source 是持久化/UI 真相，协议头只是回复寻址所需的模型可见投影。插件不注册全局系统提示词，发送准入只存在于 `send_agent_message` 的工具合同中。Client 只把 relay 投影为可见的 Agent 消息卡片，不会反向把 Agent 消息伪装成人类 `user` 来源。
 
@@ -184,7 +184,7 @@ pnpm peers check
 - `create_session` 可在当前 Host 或指定 peer 的工作区创建独立会话并发送首条文本任务。`send_agent_message` 继续接受本地 Session ID，也接受 `zr~<peerNodeId>~<sessionId>` 并以 `followup` 投递文本。回复使用 relay 提供的 `senderSessionId`。
 - 如需指定首轮模型，给 `create_session` 传入 `modelSelection: { provider, model, reasoningEffort? }`。`list_session_targets` 返回 `capabilities.createWithModel`，并在跨 Host 查询时返回接收端授予该 peer 的 `createModels`。`allowDefaultReasoning` 默认为 `false`，如需允许省略 `reasoningEffort`，应在对应的模型规则中显式启用。目标 Core 先校验并记录会话模型，再入箱首条任务。旧版对端继续支持省略模型的创建请求。显式模型请求在对端不支持时会报错。
 - 已有会话和新建会话的 Composer 均可用 `@` 查找本地会话与当前列表中可见的远端会话。选择同 Host 会话时插入原生会话引用。选择 Zen peer 会话时插入可用于投递的地址，选中这条地址本身不会读取对端历史。普通配对或缺少已确认路由的目标会标记为不可投递。
-- 创建和远端投递超时后，使用同一个 `requestId` 和同一组参数重试。`check_delivery` 查询远端回执时需要 `messageId`。已入箱和已认领均不能证明任务已完成。目标 Host 不可达时工具会报错，可以在链路恢复后用原 ID 重试。
+- 创建和远端投递超时或取消后，使用同一个 `requestId` 和同一组参数重试。取消会停止尚未开始的投递。已创建的会话会保留，已入箱的消息仍会完成持久化校验。`check_delivery` 查询远端回执时需要 `messageId`。已入箱和已认领均不能证明任务已完成。
 - 创建及投递的授权无需共享会话历史。若要让另一台机器在 Zen Remote 会话列表里看到这个会话，使用 Zen Remote 的单会话分享功能。
 
 ## 限制
@@ -193,7 +193,7 @@ pnpm peers check
 - 每条消息要包含非空白正文或至少一张图片。
 - 工具只用于独立 Session 之间通信；真实子代理既不会出现在目标列表中，也不能作为调用方使用这些工具。
 - 同一对 Session（不分发送方向）在滚动 60 秒内最多投递 10 条消息；第 11 条会在写入目标 Inbox 前被拒绝。该窗口只属于当前 Harness 进程，重启后清空。
-- 自动恢复离线会话时会使用**默认模型**（不继承它上次手动切换的模型选择）；恢复失败时消息不会被写入目标 Inbox。
+- Core 决定恢复会话时使用的模型。旧版 `agents.resume()` 兼容路径使用默认模型。恢复失败时不会写入目标 Inbox。
 - 不指定 `messageId` 时，从本进程最近 1000 条发送记录（FIFO 淘汰）中筛出当前会话发给目标的消息。重启后凭已知 `messageId` 查询持久回执状态。`sentAt` 和 `mode` 来自本进程内记账。
 - 跨 Host 首版支持文本 `followup`，持久回执以目标会话的 Inbox 日志为准。会话恢复后若仍有旧的待认领消息，重试只确认回执，待目标 Agent 后续运行时认领。
 

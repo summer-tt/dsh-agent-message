@@ -19,7 +19,7 @@
   "main": "./lib/index.js",
   "scripts": {
     "build:client": "node scripts/embed-message-preview.mjs",
-    "test": "node scripts/embed-message-preview.mjs --check && node --test",
+    "test": "node scripts/embed-message-preview.mjs --check && node scripts/isolated-tests.mjs",
     "test:web-smoke": "node scripts/web-smoke.mjs"
   },
   "exports": {

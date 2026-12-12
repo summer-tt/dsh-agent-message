@@ -63,7 +63,11 @@ function setup({ agents: initialAgents = [], services = {}, config = {} } = {}) 
     agents: {
       get: (id) => agentMap.get(String(id)),
       list: () => [...agentMap.values()],
-      resume: services.resumeAgent,
+      async resume(options) {
+        const handle = await services.resumeAgent(options)
+        agentMap.set(options.resumeSessionId, handle.agent)
+        return handle
+      },
       turnBoundaryOf: services.turnBoundaryOf,
     },
     tools: { register: (tool) => tools.set(tool.name, tool) },
@@ -84,6 +88,7 @@ function setup({ agents: initialAgents = [], services = {}, config = {} } = {}) 
       effects.push(dispose)
       return dispose
     },
+    inject: (keys, fn) => { if (services.zenRemote?.agentSessions?.register && keys.includes('zenRemote')) fn(ctx) },
     on: (name, listener) => listeners.set(name, listener),
   }
   apply(ctx, config)
@@ -1401,4 +1406,152 @@ test('冷会话恢复后以实际当前模型做图片预检', async () => {
   )
   assert.equal(result.state, 'accepted')
   assert.equal(target.inbox.nextTurn[0].content[1].type, 'image')
+})
+
+for (const queue of ['next-turn', 'next-step']) {
+  for (const [start, outcome, expected] of [[0, 'canceled', 'pending'], [1, 'canceled', 'discarded'], [1, undefined, 'claimed']]) {
+    test(`${queue} 继承 A、追加 B、移除位置 ${start} 后，B 为 ${expected}，A 始终不可核验`, async () => {
+      const sender = liveAgent('sender')
+      const to = 'fork'
+      const inherited = [spliced(queue, [relayMessage('A', sender.id)])]
+      const insert = spliced(queue, [relayMessage('B', sender.id, to)])
+      insert.data.start = 1
+      const remove = spliced(queue, [], 1)
+      Object.assign(remove.data, { start, outcome })
+      const own = [insert, remove]
+      const session = makeSession({ inherited, own })
+      // Current live Sessions expose snapshotEvents(), not a public events array.
+      delete session.events
+      const fork = liveAgent(to, to, session)
+      const sessionQuery = { readSession: async () => ({
+        session: { id: to, isSeeded: true }, inheritedEventCount: 1, events: [...inherited, ...own],
+      }) }
+      const { tools, agentMap } = setup({ agents: [sender, fork], services: { sessionQuery } })
+      const state = async messageId => (await tools.get('check_delivery').execute({ to, messageId }, { agent: sender })).entries[0].state
+      for (const online of [true, false]) {
+        if (!online) agentMap.delete(to)
+        assert.equal(await state('A'), 'unknown')
+        assert.equal(await state('B'), expected)
+      }
+    })
+  }
+}
+
+test('本地并发发送委托 Core 共享恢复，插件卸载不释放 Core 的 Agent', async () => {
+  const agent = liveAgent('sender')
+  const target = liveAgent('target')
+  const entered = Promise.withResolvers()
+  const ready = Promise.withResolvers()
+  let calls = 0
+  let disposals = 0
+  const sessionController = {
+    resolveAgent(id) {
+      assert.equal(id, target.id)
+      if (++calls === 2) entered.resolve()
+      return ready.promise
+    },
+  }
+  const harness = setup({ agents: [agent], services: {
+    sessionQuery: { readSession: async id => ({ session: { id }, events: [] }) }, sessionController,
+    resumeAgent: () => assert.fail('不得并行启动第二个恢复路径'),
+  } })
+  const send = content => harness.tools.get('send_agent_message').execute({ to: target.id, content }, { agent })
+  const results = Promise.all([send('one'), send('two')])
+  await entered.promise
+  harness.agentMap.set(target.id, target)
+  ready.resolve({ agent: target, dispose: () => disposals++ })
+  await results
+  assert.equal(target.wakeCount, 2)
+  await harness.dispose()
+  assert.equal(disposals, 0)
+  assert.equal(harness.agentMap.get(target.id), target)
+})
+
+for (const stage of ['归档', '目标卸载', '插件卸载', 'Core 拒绝']) {
+  test(`Core 恢复期间${stage}时不得绕过校验或回退投递`, async () => {
+    const agent = liveAgent('sender')
+    const target = liveAgent('target')
+    const archivedSessionIds = []
+    let fallback = 0
+    const harness = setup({ agents: [agent], services: {
+      sessionQuery: { readSession: async id => ({ session: { id }, events: [] }) },
+      workspaceRegistry: { archivedSessionIds },
+      resumeAgent: () => { fallback++; return { agent: target } },
+      sessionController: { async resolveAgent(id) {
+        if (stage === 'Core 拒绝') return { error: { code: 'session/writer-held' } }
+        if (stage !== '目标卸载') harness.agentMap.set(id, target)
+        if (stage === '归档') archivedSessionIds.push(id)
+        if (stage === '插件卸载') await harness.dispose()
+        return { agent: target }
+      } },
+    } })
+    await assert.rejects(harness.tools.get('send_agent_message').execute({ to: target.id, content: 'test' }, { agent }), /归档|卸载|无法加载/)
+    assert.equal(fallback, 0)
+    assert.equal(target.wakeCount, 0)
+  })
+}
+
+test('旧版并发恢复尚未结束就卸载时只释放一个 handle，两个发送都终止', async () => {
+  const agent = liveAgent('sender')
+  const target = liveAgent('target')
+  const ready = Promise.withResolvers()
+  const entered = Promise.withResolvers()
+  let disposals = 0
+  let resumes = 0
+  const harness = setup({ agents: [agent], services: {
+    sessionQuery: { readSession: async id => ({ session: { id }, events: [] }) },
+    resumeAgent: () => { resumes++; entered.resolve(); return ready.promise },
+  } })
+  const send = content => harness.tools.get('send_agent_message').execute({ to: target.id, content }, { agent })
+  const results = Promise.all([assert.rejects(send('one'), /卸载/), assert.rejects(send('two'), /卸载/)])
+  await entered.promise
+  const disposing = harness.dispose()
+  ready.resolve({ agent: target, dispose: () => disposals++ })
+  await Promise.all([disposing, results])
+  assert.equal(resumes, 1)
+  assert.equal(disposals, 1)
+  assert.equal(target.wakeCount, 0)
+})
+
+for (const stop of ['Zen 断开', '插件卸载']) {
+  test(`${stop}中止已注册的查询，兼容非枚举 request.signal`, async () => {
+    const entered = Promise.withResolvers()
+    const controller = new AbortController()
+    const peerNodeId = 'abcdabcd'
+    const peerFingerprint = peerNodeId.repeat(8)
+    let handle
+    const harness = setup({
+      config: { crossHostGrants: [{ nodeId: peerNodeId, fingerprint: peerFingerprint }] },
+      services: {
+        zenRemote: { agentSessions: { register(fn) { handle = fn; return () => { handle = undefined } } } },
+        sessionQuery: { async listSessions(signal) {
+          entered.resolve(signal)
+          await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+          return []
+        } },
+      },
+    })
+    const request = { operation: 'list', payload: {}, peerNodeId, peerFingerprint }
+    Object.defineProperty(request, 'signal', { value: controller.signal })
+    const result = handle(request)
+    const signal = await entered.promise
+    if (stop === 'Zen 断开') controller.abort()
+    else await harness.dispose()
+    assert.equal(signal.aborted, true)
+    assert.equal((await result).code, 'CANCELED')
+    await harness.dispose()
+    assert.equal(handle, undefined)
+  })
+}
+
+test('只提供 ownEvents 的旧宿主支持无继承日志，缺少分叉完整历史时拒绝猜测位置', async () => {
+  const agent = liveAgent('sender')
+  const session = { header: { isSeeded: false }, ownEvents: () => [spliced('next-turn', [relayMessage('m', agent.id)])] }
+  const target = liveAgent('target', 'target', session)
+  const { tools } = setup({ agents: [agent, target] })
+  const check = () => tools.get('check_delivery').execute({ to: target.id, messageId: 'm' }, { agent })
+  assert.equal((await check()).entries[0].state, 'pending')
+  session.header.isSeeded = true
+  session.inheritedEventCount = 1
+  await assert.rejects(check(), /继承边界/)
 })
