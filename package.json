@@ -1,6 +1,11 @@
 {
   "name": "dsh-agent-message",
-  "version": "1.7.0-cross-host.3",
+  "version": "1.6.5+1.0",
+  "x-fork": {
+    "upstream": "GengDaPeng/dsh-agent-message",
+    "upstreamVersion": "1.6.5",
+    "upstreamCommit": "8fd5f6e6c56c081c42becf4d38a05ea2542e18b7"
+  },
   "packageManager": "pnpm@11.1.1",
   "description": "跨会话 Agent 通信：让 DeepSeek Harness 里不同的 Agent 会话互相收发消息。",
   "keywords": ["deepseek", "deepseek-harness", "agent", "multi-agent", "messaging"],
