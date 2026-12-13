@@ -245,7 +245,9 @@ stateDiagram-v2
 ### 8.2 生命周期约束
 
 - Core 管理 `resolveAgent()` 返回的 Agent。插件卸载时不得释放这些 Agent。
-- 仅当旧版宿主缺少 `resolveAgent()` 时，本地投递才回退到 `agents.resume()`。插件复用自己恢复的 handle，收到 `agent/disposed` 时淘汰，在卸载时释放，禁止在 idle 时释放。
+- 仅当 Host 未组合 `sessionController` 服务时，本地投递才使用 `agents.resume()`。服务存在但缺少 `resolveAgent()` 或拒绝恢复时，直接终止投递。插件复用自己恢复的 handle，收到 `agent/disposed` 时淘汰，在卸载时释放，禁止在 idle 时释放。
+- 无 controller 时，最后一条 `agent-preset/selected` 决定当前 preset。没有选择事件时使用会话头的 `agentPreset`，两者都没有时由 `agentPresets.mount()` 选择默认值。无 preset 服务的 Host 只能自行恢复未记录 preset 的会话。已记录的 preset 损坏或无法挂载时拒绝恢复。
+- 在插件目录运行 `DSH_ZEN_ROOT=/path/to/zen node scripts/isolated-tests.mjs --zen` 验证两端的取消、卸载与重试。测试加载指定 Zen 构建的 `PeerMux` 和 RPC，在内存中转发加密帧，分别启动两个 Agent Message 实例。Core 的 Agent 和持久存储使用测试替身。
 - 卸载期间停止新的投递。Zen 提供 `request.signal` 时，取消排队中的请求，并在恢复或创建结束后复查取消状态。
 - 已入箱的消息继续持久化并回读校验。插件和 Zen 注册各自等待已接纳的请求结束，再完成卸载。对同一目标的写入保持串行，重试使用原 `requestId` 和参数。
 - 调用 Core 创建会话前，先按确定性的会话 ID 保存请求摘要、preset 和工作区路径。未配置 profile 时，未完成的普通创建请求只在当前插件实例的生命周期内保留摘要。无预留的旧版普通会话仍可按原规则重试。

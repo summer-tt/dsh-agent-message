@@ -111,7 +111,7 @@ Agent 会用 bash 执行这条命令，装完自动挂载、所有会话立即�
 
 - **默认在线投递**。Host 通过 `agents` 注册表查询目标。目标正在运行时调用 `steer()`，在最近可处理的步骤边界介入。目标空闲时调用 `followup()`，排入独立的新 turn。
 - **显式选择模式**。要求排入独立的新 turn 时指定 `followup`。只补充下一步上下文时指定 `inject`。已加载的目标可以使用 `steer`，只有运行中的目标可以使用 `inject`。离线目标只支持 `followup`。
-- **离线普通消息**。插件通过 `sessionQuery.observeSession()` 校验目标，再调用 `sessionController.resolveAgent()`。Core 合并并发恢复请求并管理 Agent 的生命周期。插件在 `followup()` 前复查目标是否仍已加载、未归档且允许接收消息。仅当旧版宿主缺少该接口时，本地投递才使用 `agents.resume()`，并在插件卸载时释放自己持有的 handle。
+- **离线普通消息**。插件通过 `sessionQuery.observeSession()` 校验目标，再调用 `sessionController.resolveAgent()`。Core 合并并发恢复请求并管理 Agent 的生命周期。插件在 `followup()` 前复查目标是否仍已加载、未归档且允许接收消息。仅当 Host 未组合 `sessionController` 服务时，本地投递才使用 `agents.resume()`，插件卸载时释放自己持有的 handle。若服务存在但接口不可用，插件停止恢复。
 
 会话枚举、批量标题和离线日志读取分别使用 Harness 的 `sessionQuery.listSessions()`、`readTitleSnapshots()` 与 `observeSession()`。`SessionId` 是唯一地址；`parentSession` 只记录分叉血缘，只有 `origin: subagent` 才会被识别为真实子代理。插件不直接扫描 `sessionPersistence` 重建另一份会话目录。选择 `observeSession()` 是因为它同时给出会话头、精确继承边界与事件，且能读取分叉会话；旧的 `readSession()` 在当前宿主上对分叉会话会直接抛错（种子必须等于继承前缀），仅作为宿主未提供前者时的回退。
 
@@ -194,7 +194,7 @@ pnpm peers check
 - 每条消息要包含非空白正文或至少一张图片。
 - 工具只用于独立 Session 之间通信；真实子代理既不会出现在目标列表中，也不能作为调用方使用这些工具。
 - 同一对 Session（不分发送方向）在滚动 60 秒内最多投递 10 条消息；第 11 条会在写入目标 Inbox 前被拒绝。该窗口只属于当前 Harness 进程，重启后清空。
-- Core 决定恢复会话时使用的模型。旧版 `agents.resume()` 兼容路径使用默认模型。恢复失败时不会写入目标 Inbox。
+- Core 决定恢复会话时使用的模型。未组合 `sessionController` 时，本地恢复使用默认模型，按最后一次 preset 选择或会话头挂载 preset。没有选择记录时使用服务的默认 preset。已记录的 preset 损坏或无法挂载时拒绝恢复。恢复失败时不会写入目标 Inbox。
 - 不指定 `messageId` 时，从本进程最近 1000 条发送记录（FIFO 淘汰）中筛出当前会话发给目标的消息。重启后凭已知 `messageId` 查询持久回执状态。`sentAt` 和 `mode` 来自本进程内记账。
 - 跨 Host 首版支持文本 `followup`，持久回执以目标会话的 Inbox 日志为准。会话恢复后若仍有旧的待认领消息，重试只确认回执，待目标 Agent 后续运行时认领。
 

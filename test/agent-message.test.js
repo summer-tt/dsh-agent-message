@@ -1491,7 +1491,48 @@ for (const stage of ['归档', '目标卸载', '插件卸载', 'Core 拒绝']) {
   })
 }
 
-test('旧版并发恢复尚未结束就卸载时只释放一个 handle，两个发送都终止', async () => {
+test('缺少 sessionController 时按最新选择、会话头或默认 preset 恢复', async () => {
+  const agent = liveAgent('sender')
+  const mounted = []
+  const selected = agentPreset => ({ type: 'agent-preset/selected', data: { agentPreset } })
+  const harness = setup({ agents: [agent], services: {
+    sessionQuery: { observeSession: async id => ({
+      header: { id, agentPreset: id === 'default' ? undefined : 'original' },
+      events: id === 'changed' ? [selected('old'), selected('active')] : [],
+    }) },
+    agentPresets: { mount: async (ctx, id) => mounted.push([ctx.id, id]) },
+    resumeAgent: async ({ resumeSessionId: id, setup }) => {
+      await setup?.({ id })
+      return { agent: liveAgent(id), dispose() {} }
+    },
+  } })
+  for (const to of ['changed', 'initial', 'default']) {
+    await harness.tools.get('send_agent_message').execute({ to, content: 'test' }, { agent })
+  }
+  await harness.dispose()
+  assert.deepEqual(mounted, [['changed', 'active'], ['initial', 'original'], ['default', undefined]])
+})
+
+for (const problem of ['controller 缺少方法', '缺少 preset 服务', '选择记录损坏']) {
+  test(`${problem}时不能绕过恢复限制`, async () => {
+    const agent = liveAgent('sender')
+    let resumes = 0
+    const harness = setup({ agents: [agent], services: {
+      sessionController: problem === 'controller 缺少方法' ? {} : undefined,
+      sessionQuery: { observeSession: async id => ({
+        header: { id, agentPreset: 'restricted' },
+        events: problem === '选择记录损坏' ? [{ type: 'agent-preset/selected', data: {} }] : [],
+      }) },
+      agentPresets: problem === '缺少 preset 服务' ? undefined : { mount() {} },
+      resumeAgent: async () => { resumes++; return { agent: liveAgent('target') } },
+    } })
+    await assert.rejects(harness.tools.get('send_agent_message').execute({ to: 'target', content: 'test' }, { agent }),
+      problem === 'controller 缺少方法' ? /无法加载/ : /preset/)
+    assert.equal(resumes, 0)
+  })
+}
+
+test('无 controller 并发恢复尚未结束就卸载时只释放一个 handle，两个发送都终止', async () => {
   const agent = liveAgent('sender')
   const target = liveAgent('target')
   const ready = Promise.withResolvers()
@@ -1572,6 +1613,85 @@ test('Core 重排用户消息时重新插入的旧版 relay 仍归属父会话',
   assert.equal(await check(), 'unknown')
   agentMap.delete(fork.id)
   assert.equal(await check(), 'unknown')
+})
+
+test('Zen PeerMux 双 Host 取消、卸载与离线重试只产生一条持久消息', {
+  skip: !process.env.DSH_ZEN_ROOT && '设置 DSH_ZEN_ROOT 后运行 pnpm test:zen', timeout: 5000,
+}, async t => {
+  const { connectZenPair } = await import('../scripts/zen-pair.mjs')
+  const [a, b] = await connectZenPair(t, process.env.DSH_ZEN_ROOT)
+  const agent = liveAgent('sender')
+  const target = liveAgent('target')
+  target.session.header.id = target.id
+  target.followup = message => target.session.append({ seq: 0, ...spliced('next-turn', [message]) })
+  const sender = setup({ agents: [agent], services: { zenRemote: a } })
+  const grant = { nodeId: a.nodeId, fingerprint: b.agentSessions.peers()[0].peerFingerprint, sendSessionIds: [target.id] }
+  const started = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const reading = Promise.withResolvers()
+  let stored = []
+  const receiver = agents => setup({ agents, config: { crossHostGrants: [grant] }, services: {
+    zenRemote: b,
+    workspaceRegistry: { list: () => [], archivedSessionIds: [] },
+    sessions: { async flush(session) {
+      started.resolve()
+      await release.promise
+      stored = structuredClone(session.snapshotEvents())
+      return true
+    } },
+    sessionPersistence: { async open(id, mode, { signal }) {
+      assert.equal(id, target.id)
+      assert.equal(mode, 'read')
+      if (!stored.length) {
+        reading.resolve(signal)
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+        signal.throwIfAborted()
+      }
+      return { header: target.session.header, inheritedEventCount: 0,
+        read: async () => ({ events: structuredClone(stored) }), close() {} }
+    } },
+  } })
+  let host = receiver([])
+  t.after(async () => { release.resolve(); await sender.dispose(); await host.dispose() })
+  const to = `zr~${b.nodeId}~${target.id}`
+  const send = (signal, content = 'hello') => sender.tools.get('send_agent_message').execute(
+    { to, content, requestId: 'retry-id' }, { agent, signal })
+  const before = new AbortController()
+  const cold = assert.rejects(send(before.signal), /aborted.*retry-id/)
+  const remoteSignal = await reading.promise
+  const canceled = new Promise(resolve => remoteSignal.addEventListener('abort', resolve, { once: true }))
+  before.abort()
+  await Promise.all([cold, canceled])
+  assert.equal(target.session.events.length, 0)
+
+  host.agentMap.set(target.id, target)
+  const after = new AbortController()
+  const accepted = assert.rejects(send(after.signal), /aborted.*retry-id/)
+  await started.promise
+  after.abort()
+  await accepted
+  let disposed = false
+  const unloading = host.dispose().then(() => { disposed = true })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(disposed, false)
+  release.resolve()
+  await unloading
+  assert.equal(stored.length, 1)
+  const [message] = stored[0].data.inserted
+  assert.equal(message.source.senderSessionId, `zr~${a.nodeId}~${agent.id}`)
+  assert.equal(message.source.senderHostFingerprint, grant.fingerprint)
+
+  host = receiver([])
+  const retry = await send()
+  assert.equal(retry.messageId, message.id)
+  assert.equal(retry.targetRuntimeStatus, 'offline')
+  assert.equal(retry.targetHostFingerprint, a.agentSessions.peers()[0].peerFingerprint)
+  await assert.rejects(send(undefined, 'changed'), /REQUEST_CONFLICT/)
+  const receipt = async () => (await sender.tools.get('check_delivery').execute({ to, messageId: message.id }, { agent })).entries[0]
+  assert.equal((await receipt()).state, 'pending')
+  stored.push({ seq: 1, ...spliced('next-turn', [], 1) })
+  assert.equal((await receipt()).state, 'claimed')
+  assert.equal(target.session.events.length, 1)
 })
 
 test('卸载停止接纳远端请求，等待已入箱消息完成 flush、回读与关闭', async () => {
