@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { Context, Service } from '@deepseek-ai/cordis'
 
 import { apply, inject, Config } from '../lib/index.js'
 
@@ -57,36 +58,33 @@ function setup({ agents: initialAgents = [], services = {}, config = {} } = {}) 
   const agentMap = new Map(initialAgents.map((agent) => [String(agent.id), agent]))
   const tools = new Map()
   const listeners = new Map()
-  const effects = []
+  const root = new Context()
+  class Agents extends Service {
+    get(id) { return agentMap.get(String(id)) }
+    list() { return [...agentMap.values()] }
+    async resume(options) {
+      const pending = Promise.resolve(services.resumeAgent(options))
+      this.ctx.effect(() => async () => {
+        const handle = await pending.catch(() => undefined)
+        await handle?.dispose?.()
+      })
+      const handle = await pending
+      agentMap.set(options.resumeSessionId, handle.agent)
+      return handle
+    }
+    turnBoundaryOf = services.turnBoundaryOf
+  }
+  new Agents(root, 'agents')
   const ctx = {
-    fiber: { state: 'active' },
-    agents: {
-      get: (id) => agentMap.get(String(id)),
-      list: () => [...agentMap.values()],
-      async resume(options) {
-        const handle = await services.resumeAgent(options)
-        agentMap.set(options.resumeSessionId, handle.agent)
-        return handle
-      },
-      turnBoundaryOf: services.turnBoundaryOf,
-    },
+    fiber: root.fiber,
+    agents: root.agents,
+    plugin: plugin => root.plugin(plugin),
+    effect: factory => root.effect(factory),
     tools: { register: (tool) => tools.set(tool.name, tool) },
     get(name) {
       if (name === 'workspaceRegistry') return services.workspaceRegistry ?? { archivedSessionIds: [] }
       if (name === 'sessionTitle') return services.sessionTitle ?? { get: (session) => ({ title: session.agentTitle ?? '发送者' }) }
       return services[name]
-    },
-    effect(factory) {
-      const cleanup = factory()
-      if (typeof cleanup !== 'function') return cleanup
-      let active = true
-      const dispose = async () => {
-        if (!active) return
-        active = false
-        await cleanup()
-      }
-      effects.push(dispose)
-      return dispose
     },
     inject: (keys, fn) => { if (services.zenRemote?.agentSessions?.register && keys.includes('zenRemote')) fn(ctx) },
     on: (name, listener) => listeners.set(name, listener),
@@ -96,9 +94,7 @@ function setup({ agents: initialAgents = [], services = {}, config = {} } = {}) 
     tools,
     listeners,
     agentMap,
-    async dispose() {
-      for (const effect of effects.reverse()) await effect()
-    },
+    dispose: () => root.fiber.dispose(),
   }
 }
 
@@ -1652,95 +1648,121 @@ test('Zen PeerMux 双 Host 取消、卸载与离线重试只产生一条持久�
     } },
   } })
   let host = receiver([])
-  t.after(async () => { release.resolve(); await sender.dispose(); await host.dispose() })
-  const to = `zr~${b.nodeId}~${target.id}`
-  const send = (signal, content = 'hello') => sender.tools.get('send_agent_message').execute(
-    { to, content, requestId: 'retry-id' }, { agent, signal })
   const before = new AbortController()
-  const cold = assert.rejects(send(before.signal), /aborted.*retry-id/)
-  const remoteSignal = await reading.promise
-  const canceled = new Promise(resolve => remoteSignal.addEventListener('abort', resolve, { once: true }))
-  before.abort()
-  await Promise.all([cold, canceled])
-  assert.equal(target.session.events.length, 0)
-
-  host.agentMap.set(target.id, target)
   const after = new AbortController()
-  const accepted = assert.rejects(send(after.signal), /aborted.*retry-id/)
-  await started.promise
-  after.abort()
-  await accepted
-  let disposed = false
-  const unloading = host.dispose().then(() => { disposed = true })
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(disposed, false)
-  release.resolve()
-  await unloading
-  assert.equal(stored.length, 1)
-  const [message] = stored[0].data.inserted
-  assert.equal(message.source.senderSessionId, `zr~${a.nodeId}~${agent.id}`)
-  assert.equal(message.source.senderHostFingerprint, grant.fingerprint)
+  let unloading
+  try {
+    const to = `zr~${b.nodeId}~${target.id}`
+    const send = (signal, content = 'hello') => sender.tools.get('send_agent_message').execute(
+      { to, content, requestId: 'retry-id' }, { agent, signal })
+    const cold = assert.rejects(send(before.signal), /aborted.*retry-id/)
+    const remoteSignal = await reading.promise
+    const canceled = new Promise(resolve => remoteSignal.addEventListener('abort', resolve, { once: true }))
+    before.abort()
+    await Promise.all([cold, canceled])
+    assert.equal(target.session.events.length, 0)
 
-  host = receiver([])
-  const retry = await send()
-  assert.equal(retry.messageId, message.id)
-  assert.equal(retry.targetRuntimeStatus, 'offline')
-  assert.equal(retry.targetHostFingerprint, a.agentSessions.peers()[0].peerFingerprint)
-  await assert.rejects(send(undefined, 'changed'), /REQUEST_CONFLICT/)
-  const receipt = async () => (await sender.tools.get('check_delivery').execute({ to, messageId: message.id }, { agent })).entries[0]
-  assert.equal((await receipt()).state, 'pending')
-  stored.push({ seq: 1, ...spliced('next-turn', [], 1) })
-  assert.equal((await receipt()).state, 'claimed')
-  assert.equal(target.session.events.length, 1)
+    host.agentMap.set(target.id, target)
+    const accepted = assert.rejects(send(after.signal), /aborted.*retry-id/)
+    await started.promise
+    after.abort()
+    await accepted
+    let disposed = false
+    unloading = host.dispose().then(() => { disposed = true })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(disposed, false)
+    release.resolve()
+    await unloading
+    assert.equal(stored.length, 1)
+    const [message] = stored[0].data.inserted
+    assert.equal(message.source.senderSessionId, `zr~${a.nodeId}~${agent.id}`)
+    assert.equal(message.source.senderHostFingerprint, grant.fingerprint)
+
+    host = receiver([])
+    const retry = await send()
+    assert.equal(retry.messageId, message.id)
+    assert.equal(retry.targetRuntimeStatus, 'offline')
+    assert.equal(retry.targetHostFingerprint, a.agentSessions.peers()[0].peerFingerprint)
+    await assert.rejects(send(undefined, 'changed'), /REQUEST_CONFLICT/)
+    const receipt = async () => (await sender.tools.get('check_delivery').execute({ to, messageId: message.id }, { agent })).entries[0]
+    assert.equal((await receipt()).state, 'pending')
+    stored.push({ seq: 1, ...spliced('next-turn', [], 1) })
+    assert.equal((await receipt()).state, 'claimed')
+    assert.equal(target.session.events.length, 1)
+  } finally {
+    before.abort()
+    after.abort()
+    release.resolve()
+    await Promise.all([unloading, sender.dispose(), host.dispose()])
+  }
 })
 
-test('卸载停止接纳远端请求，等待已入箱消息完成 flush、回读与关闭', async () => {
+test('Cordis 卸载先停止接纳远端请求，等待 flush、回读与关闭后再释放本地恢复的 Agent', { timeout: 3000 }, async () => {
+  const root = new Context()
   const peerNodeId = 'abcdabcd'
   const peerFingerprint = peerNodeId.repeat(8)
   const target = liveAgent('target')
   target.session.header.id = target.id
-  let handle
-  let closed = false
-  let disposed = false
+  const tools = new Map()
+  const order = []
+  let handle, loaded, disposing
   const flushing = Promise.withResolvers()
   const flushed = Promise.withResolvers()
   const reading = Promise.withResolvers()
   const read = Promise.withResolvers()
-  target.followup = message => target.session.append({ seq: 0, ...spliced('next-turn', [message]) })
-  const harness = setup({
-    agents: [target],
-    config: { crossHostGrants: [{ nodeId: peerNodeId, fingerprint: peerFingerprint, sendSessionIds: [target.id] }] },
-    services: {
-      zenRemote: { agentSessions: { register(fn) { handle = fn; return () => { handle = undefined } } } },
-      workspaceRegistry: { list: () => [], archivedSessionIds: [] },
-      sessions: { async flush() { flushing.resolve(); return flushed.promise } },
-      sessionPersistence: { async open() {
-        assert.equal(disposed, false)
-        return {
-          inheritedEventCount: 0,
-          async read() { reading.resolve(); await read.promise; return { events: target.session.snapshotEvents() } },
-          async close() { closed = true },
-        }
-      } },
-    },
+  // AgentRegistry.resume binds the loop's automatic teardown to its caller's fiber.
+  class Agents extends Service {
+    get(id) { if (id === target.id) return loaded }
+    async resume() {
+      loaded = target
+      const dispose = this.ctx.effect(() => () => { loaded = undefined; order.push('release') })
+      return { agent: target, dispose }
+    }
+  }
+  new Agents(root, 'agents')
+  root.provide('tools', { register: tool => tools.set(tool.name, tool) })
+  root.provide('sessionQuery', { observeSession: async () => ({ header: target.session.header, events: [] }) })
+  root.provide('zenRemote', { agentSessions: { register(fn) { handle = fn; return () => { handle = undefined } } } })
+  root.provide('workspaceRegistry', { list: () => [], archivedSessionIds: [] })
+  root.provide('sessions', { async flush() { flushing.resolve(); await flushed.promise; order.push('flush'); return true } })
+  root.provide('sessionPersistence', { async open() {
+    return {
+      inheritedEventCount: 0,
+      async read() { reading.resolve(); await read.promise; order.push('read'); return { events: target.session.snapshotEvents() } },
+      async close() { order.push('close') },
+    }
+  } })
+  const plugin = root.plugin({ inject, apply }, {
+    crossHostGrants: [{ nodeId: peerNodeId, fingerprint: peerFingerprint, sendSessionIds: [target.id] }],
   })
-  const request = { operation: 'send', peerNodeId, peerFingerprint, payload: {
-    requestId: 'r', senderSessionId: 'sender', senderTitle: 'sender', content: 'one', targetSessionId: target.id,
-  } }
-  const registered = handle
-  const result = handle(request)
-  await flushing.promise
-  const disposing = harness.dispose().then(() => { disposed = true })
-  await new Promise(resolve => setImmediate(resolve))
-  assert.equal(handle, undefined)
-  assert.equal(disposed, false)
-  assert.equal((await registered(request)).code, 'CANCELED')
-  flushed.resolve(true)
-  await reading.promise
-  assert.equal(disposed, false)
-  read.resolve()
-  await disposing
-  assert.equal(closed, true)
-  assert.equal((await result).code, 'CANCELED')
-  assert.equal(target.session.ownEvents().length, 1)
+  try {
+    await plugin.await()
+    await tools.get('send_agent_message').execute({ to: target.id, content: 'wake' }, { agent: liveAgent('local') })
+    assert.equal(loaded, target)
+    target.followup = message => target.session.append({ seq: 0, ...spliced('next-turn', [message]) })
+    const request = { operation: 'send', peerNodeId, peerFingerprint, payload: {
+      requestId: 'r', senderSessionId: 'sender', senderTitle: 'sender', content: 'one', targetSessionId: target.id,
+    } }
+    const registered = handle
+    const result = handle(request)
+    await flushing.promise
+    disposing = plugin.dispose().then(() => order.push('unload'))
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(handle, undefined)
+    assert.deepEqual(order, [])
+    assert.equal((await registered(request)).code, 'CANCELED')
+    flushed.resolve()
+    await reading.promise
+    assert.deepEqual(order, ['flush'])
+    read.resolve()
+    await disposing
+    assert.deepEqual(order, ['flush', 'read', 'close', 'release', 'unload'])
+    assert.equal((await result).code, 'CANCELED')
+    assert.equal(target.session.ownEvents().length, 1)
+  } finally {
+    flushed.resolve()
+    read.resolve()
+    await disposing
+    await root.fiber.dispose()
+  }
 })

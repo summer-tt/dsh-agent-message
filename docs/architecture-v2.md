@@ -245,7 +245,8 @@ stateDiagram-v2
 ### 8.2 生命周期约束
 
 - Core 管理 `resolveAgent()` 返回的 Agent。插件卸载时不得释放这些 Agent。
-- 仅当 Host 未组合 `sessionController` 服务时，本地投递才使用 `agents.resume()`。服务存在但缺少 `resolveAgent()` 或拒绝恢复时，直接终止投递。插件复用自己恢复的 handle，收到 `agent/disposed` 时淘汰，在卸载时释放，禁止在 idle 时释放。
+- 仅当 Host 未组合 `sessionController` 服务时，本地投递才使用 `agents.resume()`。服务存在但缺少 `resolveAgent()` 或拒绝恢复时，直接终止投递。插件只合并正在执行的恢复请求。恢复后从 `agents` 查询在线目标，空闲时保持加载。
+- Core 将 `agents.resume()` 创建的 Agent 生命周期绑定到调用方的 Cordis fiber。首次本地恢复时，插件创建独立子 fiber，使用它的上下文恢复 Agent。Cordis 并行清理同级 effect，因此插件用同一个 generator effect 按逆序执行清理，先停止接纳并等待已接纳的操作完成，再卸载子 fiber，由 Core 释放恢复的 Agent。
 - 无 controller 时，最后一条 `agent-preset/selected` 决定当前 preset。没有选择事件时使用会话头的 `agentPreset`，两者都没有时由 `agentPresets.mount()` 选择默认值。无 preset 服务的 Host 只能自行恢复未记录 preset 的会话。已记录的 preset 损坏或无法挂载时拒绝恢复。
 - 在插件目录运行 `DSH_ZEN_ROOT=/path/to/zen node scripts/isolated-tests.mjs --zen` 验证两端的取消、卸载与重试。测试加载指定 Zen 构建的 `PeerMux` 和 RPC，在内存中转发加密帧，分别启动两个 Agent Message 实例。Core 的 Agent 和持久存储使用测试替身。
 - 卸载期间停止新的投递。Zen 提供 `request.signal` 时，取消排队中的请求，并在恢复或创建结束后复查取消状态。
