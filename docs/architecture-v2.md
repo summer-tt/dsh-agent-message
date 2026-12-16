@@ -224,6 +224,8 @@ Relay 使用 Harness 原生 `UserMessage`：
 
 接收端将 Zen RPC 提供的节点 ID 和完整指纹与当前在线 peer 核对。所有通过认证的 peer 都能发现工作区、可用 preset 和普通未归档会话，无需逐个配置。Core 负责校验创建请求中的 preset 和模型。查询回执仍须匹配原发送节点指纹和发送会话。会话历史分享沿用 Zen 自己的规则。
 
+跨 Host 的列表、投递、恢复和回执查询统一按会话头判断目标类型。只允许 `origin` 缺省或为 `rewind` 的未归档会话，普通 fork 的 `parentSession` 不影响投递。
+
 接收端在目标会话的串行队列中复核 peer 身份和 Agent 实例。新消息省略模式或指定 `followup` 时可自动恢复离线会话。显式 `steer` 不会触发离线恢复。请求摘要区分自动选择和两种显式模式，`followup` 兼容原摘要。消息 ID 的计算方式保持不变。重试以首次入箱记录确定实际模式，即使目标已离线也可核对持久回执。Core 在取消中的 turn 不再接收新输入时可能将唤醒消息排入 `next-turn`，此时回执显示 `followup`。
 
 ## 8. Cold Session 与生命周期

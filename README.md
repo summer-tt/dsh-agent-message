@@ -170,6 +170,8 @@ pnpm peers check
 
 两端安装含会话 RPC 的 Zen Remote 与本插件，并加入同一 Zen peer 网络。接收端根据 Zen 当前已认证的在线节点及其完整指纹确认身份。每个这样的 peer 都能列出全部工作区、可用 preset 和普通未归档会话的标题、ID、状态，在任何工作区创建会话，并向所有普通未归档会话投递文本。新加入的 peer 和新建的工作区自动适用。只在相互信任的节点之间启用。发起协作仍需用户授权。
 
+跨 Host 的普通会话包括普通 fork 和撤回消息后接替原会话的 `rewind`。侧边对话、子代理和已归档会话不会出现在远端列表中，也不能通过指定 ID 跨 Host 投递、恢复或查询回执。
+
 **升级提示**　新版接收端不再提供按 peer 配置权限的选项。原有 `crossHostGrants` 整段配置（包括 `allowResume: false`）不再生效，可在升级后移除。旧版接收端仍执行自己的配置。离线恢复会启动 Agent，可能产生模型调用。
 
 - 用 `list_session_hosts` 查可用 peer，再用 `list_session_targets` 查工作区、preset 和会话地址。查询列表不会唤醒会话。

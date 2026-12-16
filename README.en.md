@@ -169,6 +169,8 @@ Set `DSH_ZEN_ROOT` to a built Zen Remote checkout to include signed cross-Host d
 
 Install this plugin and a version of Zen Remote with session RPC on both Hosts. Only join a Zen network whose members you trust. Every authenticated online peer can discover all workspaces, usable presets, and ordinary unarchived sessions (including titles, IDs and status). Peers can create sessions in any workspace and send text to any of those sessions. This includes future peers and workspaces. Reading history in Zen remains a separate sharing decision. Agents still need user authorization to collaborate.
 
+Ordinary sessions include regular forks and `rewind` replacements. Cross-Host discovery, delivery, resume and receipt lookup exclude side conversations, subagents and archived sessions, even when the caller supplies an exact ID.
+
 **Upgrade notice** Updated receivers ignore the entire legacy `crossHostGrants` section, including `allowResume: false`. You can remove it after upgrading. There are no per-peer plugin permissions. Older receivers still enforce their own configuration. Resuming a session can incur model usage.
 
 Use `list_session_hosts` and `list_session_targets` to discover addresses and capabilities without waking sessions. When `capabilities.createWithModel` is available, `create_session` accepts `modelSelection` with `provider`, `model` and optional `reasoningEffort`. The receiving Core validates the selected preset and model settings.

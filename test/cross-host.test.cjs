@@ -223,7 +223,8 @@ test('steer rechecks peer identity and never falls back on cold targets', async 
   const host = makeHost()
   const request = routed('steer')
   const probe = { capabilitiesOnly: true }
-  assert.equal((await host.remote('list', probe)).capabilities.steer, true)
+  assert.deepEqual(await host.remote('list', probe), { ok: true, capabilities: { steer: true, createWithModel: false } })
+  assert.deepEqual(host.counters.titleReads, [])
   assert.equal((await host.remote('list', probe, { peerFingerprint: 'bad' })).code, 'FORBIDDEN')
   assert.equal((await host.remote('send', request, { peerFingerprint: 'bad' })).code, 'FORBIDDEN')
   for (const mode of ['inject', null, 'unknown', 'steer']) {
@@ -377,16 +378,29 @@ test('new Zen peers can create, address and resume sessions in newly added works
   assert.equal(host.counters.enqueue, 2)
 })
 
-test('archived sessions and subagents stay unavailable even by exact ID', async () => {
+test('side conversations, archived sessions and subagents stay unavailable even by exact ID', async () => {
   const host = makeHost()
   host.archivedSessionIds.push('archived')
   host.addSession('archived', { loaded: false })
   host.addSession('child', { origin: 'subagent', loaded: false })
-  for (const targetSessionId of ['child', 'archived']) {
+  host.addSession('side-live', { origin: 'side' })
+  host.addSession('side-offline', { origin: 'side', loaded: false })
+  for (const targetSessionId of ['child', 'archived', 'side-live', 'side-offline']) {
     assert.equal((await host.remote('send', { ...sendPayload, targetSessionId })).code, 'NOT_FOUND')
     assert.equal((await host.remote('delivery', { ...sender, targetSessionId, messageId: 'm' })).code, 'NOT_FOUND')
   }
   assert.equal(host.counters.resolve + host.counters.enqueue, 0)
+})
+
+test('a rewind replacement remains discoverable and can resume for delivery', async () => {
+  const host = makeHost()
+  const targetSessionId = 'rewind-replacement'
+  host.addSession(targetSessionId, { origin: 'rewind', loaded: false })
+  assert.ok((await host.remote('list', {})).sessions.some(row => row.id === targetSessionId))
+  const result = await host.remote('send', { ...sendPayload, targetSessionId })
+  assert.equal(result.ok, true)
+  assert.equal(host.counters.resolve, 1)
+  assert.equal(host.counters.enqueue, 1)
 })
 
 test('an asynchronous read of an empty session cannot admit the first task over concurrent work', async () => {
@@ -457,6 +471,8 @@ test('list returns every workspace, usable preset and ordinary unarchived sessio
   for (const id of ['session-archived', 'session-child', 'session-offline']) workspace.sessionIds.push(id)
   host.addSession('session-archived')
   host.addSession('session-child', { origin: 'subagent' })
+  host.addSession('session-side', { origin: 'side' })
+  host.addSession('session-side-offline', { origin: 'side', loaded: false })
   host.addSession('session-offline', { loaded: false })
   host.addSession('session-private')
   host.addSession('session-exact', { cwd: '/workspace/private', loaded: false })
@@ -503,6 +519,8 @@ test('explicit model creation requires receiver support and Core validation only
   const payload = { ...createPayload, modelSelection: explicitModel }
   assert.equal((await makeHost().remote('createWithModel', payload)).code, 'UNSUPPORTED')
   const host = await modelHost(t)
+  assert.deepEqual(await host.remote('list', { capabilitiesOnly: true }), { ok: true, capabilities: { steer: true, createWithModel: true } })
+  assert.deepEqual(host.counters.titleReads, [])
   assert.equal((await host.remote('list', {})).capabilities.createWithModel, true)
   assert.equal((await host.remote('create', payload)).code, 'INVALID_REQUEST')
   host.controls.modelUnavailable = true
