@@ -29,6 +29,7 @@ if (process.env.NODE_TEST_CONTEXT) {
 function isolatedEnv(home) {
   return {
     PATH: process.env.PATH,
+    ...(process.env.npm_execpath?.endsWith('pnpm.cjs') && { npm_execpath: process.env.npm_execpath }),
     ...(zenRoot && { DSH_ZEN_ROOT: zenRoot }),
     HOME: home, USERPROFILE: home, TMPDIR: home, TEMP: home, TMP: home,
     DSH_HOME: join(home, '.dsh'), DSH_AGENTS_HOME: join(home, '.agents'),

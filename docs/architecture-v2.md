@@ -4,13 +4,13 @@
 >
 > 初稿：2026-08-14
 >
-> 本次修订：2026-11-10（Harness `0.2.2-rc.1` 适配复核）
+> 本次修订：2026-12-16（Harness `0.3.0-rc.2` 适配）
 >
-> 范围：同一 DeepSeek Harness 进程内，独立 Session 之间的引用、消息投递与传输诊断。
+> 范围：独立 Session 之间的引用、消息投递与传输诊断，含经 Zen 授权的跨 Host 文本投递。
 
 ## 1. 设计结论
 
-本插件只做一件事：**让一个 Harness Session 能够向另一个已存在的 Session 投递消息。**
+本插件让一个 Harness Session 向已有或新建的独立 Session 投递消息。
 
 围绕这件事，固定以下边界：
 
@@ -19,10 +19,10 @@
 3. Harness 原生 Session Reference 拥有 `@` 会话选择和有界只读快照；Plugin Client 只拥有 relay 显示投影、发送方跳转和插件设置；
 4. `@` 会读取一份由 Harness 标记为不可信的有界快照，但不会自动发送消息或唤醒目标；
 5. 消息使用 Harness 原生 `UserMessage` 和原生 `MessageId`，不建立第二套消息系统；
-6. 省略模式时，运行中的目标用 `steer`，空闲或离线的目标用 `followup`。
+6. 本地投递省略模式时，运行中的目标用 `steer`，空闲或离线的目标用 `followup`。
 7. 一次通信不得归档、卸载、隐藏或以其他方式改变目标 Session 的产品属性；
 8. 回执只证明传输事实，不证明目标任务已完成；
-9. 当前不设计自动请求/回复关联、自动回复链、广播或跨进程传输。
+9. 跨 Host 仅支持经 Zen 认证和授权的文本 `followup`。
 
 这份架构优先服从 Harness 的公开对象和生命周期。无法通过公开 seam 稳定实现的能力，不进入当前核心合同。
 
@@ -48,7 +48,7 @@
 - 不要求 B 返回“收到”等传输确认；
 - 不自动把 B 的普通回答转发回 A；
 - 不建立请求/回复状态机或自动关联；
-- 不实现跨进程、跨机器、广播、共享任务表或独立 mailbox。
+- 不实现广播、共享任务表或独立 mailbox。
 
 读取不属于本通信插件的 Owner 范围。`@` 的快照读取和不可信内容边界由 Harness 原生 Session Reference 拥有；插件既不复制这项能力，也不把引用转换成隐式发送。
 
@@ -144,7 +144,7 @@ Harness 是以下事实的唯一 Owner：
 
 插件不得直接追加核心 Inbox 事件，不得调用私有 wake 方法，也不得维护第二份 pending mailbox。
 
-回执只归属于发出消息的调用会话。批量查询按发送方和目标筛选内存记账。本地和跨 Host 查询都重放完整的 `next-turn` 和 `next-step` 队列，保留继承消息占据的位置。以消息首次插入的位置判断归属。Core 重排队列时会把整段消息重新插入，继承消息仍归属于父会话。只有目标会话自有的首次插入事件可以证明归属，还须核对 relay 来源。在线读取 `Session.snapshotEvents()`，离线读取逻辑会话快照，跨 Host 回执使用持久日志。以 `inheritedEventCount` 区分自有事件，旧合同兼容 `header.seedLength`。继承边界无法判定时明确报错。
+回执只归属于发出消息的调用会话。批量查询按发送方和目标筛选内存记账。本地和跨 Host 查询都重放完整的 `next-turn` 和 `next-step` 队列，保留继承消息占据的位置。以消息首次插入的位置判断归属。Core 重排队列时会把整段消息重新插入，继承消息仍归属于父会话。只有目标会话自有的首次插入事件可以证明归属，还须核对 relay 来源。在线读取 `Session.readEvents(0, seq)`，离线读取逻辑会话快照，跨 Host 回执使用持久日志。以 `inheritedEventCount` 区分自有事件，旧合同兼容 `header.seedLength`。继承边界无法判定时明确报错。
 
 ## 5. Harness 原生 `@` Session Reference 语义
 
@@ -235,9 +235,9 @@ stateDiagram-v2
 
 当目标未加载时：
 
-1. 通过 `sessionQuery.observeSession()` 读取一份逻辑会话观察，确认目标存在且可通信；该接口同时给出会话头、精确继承边界与事件，且能读取分叉会话。宿主未提供它时才回退到 `readSession()`——当前宿主上 `readSession()` 对分叉会话会因「种子必须等于继承前缀」直接抛错；
-2. 调用 `sessionController.resolveAgent()`，由 Core 合并并发恢复请求。
-3. 复查 `agents.get(sessionId)` 仍指向同一 Agent，确认目标未归档且允许接收消息。
+1. 确认目标未归档且投递方式为 `followup`。
+2. 调用 `sessionController.resolveAgent(sessionId)`，由 Core 合并并发恢复请求并保留目标的模型选择。调用方取消时立即停止等待，共享恢复可以继续。
+3. 复查调用仍然有效、`agents.get(sessionId)` 仍指向同一 Agent、目标未归档且允许接收消息。
 4. 调用 `agent.followup(message)`。
 5. 目标完成后保持 Harness 中正常的 idle loaded 状态；
 6. 后续消息优先通过 `agents.get(sessionId)` 复用它。
@@ -250,6 +250,7 @@ stateDiagram-v2
 - 无 controller 时，最后一条 `agent-preset/selected` 决定当前 preset。没有选择事件时使用会话头的 `agentPreset`，两者都没有时由 `agentPresets.mount()` 选择默认值。无 preset 服务的 Host 只能自行恢复未记录 preset 的会话。已记录的 preset 损坏或无法挂载时拒绝恢复。
 - 在插件目录运行 `DSH_ZEN_ROOT=/path/to/zen node scripts/isolated-tests.mjs --zen` 验证两端的取消、卸载与重试。测试加载指定 Zen 构建的 `PeerMux` 和 RPC，在内存中转发加密帧，分别启动两个 Agent Message 实例。Core 的 Agent 和持久存储使用测试替身。
 - 卸载期间停止新的投递。Zen 提供 `request.signal` 时，取消排队中的请求，并在恢复或创建结束后复查取消状态。
+- 跨 Host 发送和幂等创建以 `readEvents(inheritedEventCount, seq)` 读取自有事件来去重。异步读取结束后，入箱前再检查授权、归档和 Agent 身份。若空会话在校验期间有新事件，首条消息暂不入箱，调用方可以用原 `requestId` 和参数重试。
 - 已入箱的消息继续持久化并回读校验。插件和 Zen 注册各自等待已接纳的请求结束，再完成卸载。对同一目标的写入保持串行，重试使用原 `requestId` 和参数。
 - 调用 Core 创建会话前，先按确定性的会话 ID 保存请求摘要、preset 和工作区路径。未配置 profile 时，未完成的普通创建请求只在当前插件实例的生命周期内保留摘要。无预留的旧版普通会话仍可按原规则重试。
 - 正常通信必须保持 Session 在侧边栏、`@` 列表和 Harness store 中可见。
@@ -302,6 +303,8 @@ Relay 本身既不要求回复，也不禁止回复。是否回传只由消息�
 
 兼容的 Core 通过 `conversation.chat.turn-trigger.relay` 与 `conversation.chat.context.relay` 提供结构化收件数据，通过 `tool.call.toolview` 按工具名分派发件记录。Core 负责时间线顺序和分组。插件根据持久化的 `source.senderSessionId` 或工具目标 Session ID 导航，通过会话列表解析当前显示标题。正文中的模型寻址协议头仅在展示时隐藏。
 
+原生 `session_send_message` 与子代理 `send_message` 共用 `kind: agent-message` 和 `form: relay`。仅当首个独立文本块与 `Session ${senderSessionId} sent a message: ` 完全匹配时，卡片按独立会话展示并隐藏该前缀。导航使用持久化的发送方 ID，两种原生消息都不产生插件回执。
+
 发件成功的呈现元数据包含 `tool: 'send_agent_message'`。图文或纯图的发件记录还保存按顺序排列的 `imageRefs`，其中只有预览所需的存储引用。展开卡片时，发件从发送方会话加载，收件从接收方会话的原生 `ImageBlock` 加载。两者复用 Web 原生附件画廊及会话授权 loader，工具结果和投递日志不复制图片字节。当历史窗口只加载到结果时，Core 可用工具标记和成功结果的结构识别发件记录。没有调用头或可识别元数据的旧记录沿用通用工具呈现。投递成功只表示目标收件箱已接纳。
 
 旧版 Core 未声明收件 slots 时，插件沿用原生 context 和 turn-trigger 行的 `MutationObserver` 兼容层，在展开后补充可跳转的发送方。观察器只处理新增或移除的局部子树，标题变化只刷新已登记的旧版链接。收发卡片和兼容层均只参与界面呈现。
@@ -311,7 +314,9 @@ Relay 本身既不要求回复，也不禁止回复。是否回传只由消息�
 | 侧 | 必需服务 | 缺失时行为 |
 |---|---|---|
 | Host | `agents`、`tools`、`sessionQuery` | 插件不加载，不自行扫描日志或仿造运行时 |
-| Client | `slots`、`timer`、`sessions`、`uiWorkspace`、`locale` | Client 扩展不加载；Host 工具仍可工作 |
+| Host（恢复） | `sessionController` | 缺少服务时仅本地投递可使用 `agents.resume()` |
+| Client | `slots`、`sessions`、`uiWorkspace`、`locale` | Client 扩展不加载，Host 工具仍可工作 |
+| Client（可选） | `configForms` | 插件配置区不可用 |
 
 Host 端插件配置使用 Cordis `Config` 的 `.volatile()` 字段。Harness settings 更新字段引用，Host 在渲染卡片时通过 `.get()` 读取当前值。Harness `0.2.2-rc.1` 起，第三方插件的 `Config` 不再自动出现在设置页；Plugin Client 通过 `plugins.bundle.config` 槽（key = `dsh-agent-message`）把 `showTechnicalDetails` 配置区直接渲染在插件详情页「详细介绍」与「包含的组件」之间，经 `ctx.inject(["configForms"])` 注入的 `ConfigFormController` 读写同一个 settings namespace，`configForms` 缺失时该入口静默不注册。Client 侧 `uiWorkspace` 只用于把发送方 Session ID 导航到前台；服务缺失时跳转静默降级，不影响投递与回执。
 
@@ -324,7 +329,7 @@ Host 端插件配置使用 Cordis `Config` 的 `.volatile()` 字段。Harness se
 3. 只有明确 `origin === "subagent"` 的真实子代理被过滤；
 4. `@B` 只触发 Harness 原生的有界只读快照，不发送、不唤醒 B；
 5. 用户未明确要求发送，且不存在已授权编排职责时，不调用消息工具；
-6. 省略模式时，运行中的目标用 `steer`，空闲或离线的目标用 `followup`。显式 `followup` 将消息排入独立的 FIFO turn。
+6. 本地投递省略模式时，运行中的目标用 `steer`，空闲或离线的目标用 `followup`。显式 `followup` 将消息排入独立的 FIFO turn。
 7. 显式 `steer` 支持已加载的空闲会话并唤醒目标。`inject` 只接受运行中的目标，且必须显式指定。
 8. 每条 relay 只有一个 Harness 原生 MessageId；
 9. Agent 消息明确标记真实 sender Session，不能冒充真人授权；
@@ -336,14 +341,21 @@ Host 端插件配置使用 Cordis `Config` 的 `.volatile()` 字段。Harness se
 15. cold Session 完成后保持正常可见，不因 idle dispose 从侧边栏或 `@` 消失；
 16. 插件不修改归档、标题、血缘和其他 Session 产品属性；
 17. Client DOM 美化失效时，消息投递、来源和权限仍然正确；
-18. 当前没有第二份 Inbox、spool、自动回复状态机或跨进程 transport。
+18. 当前没有第二份 Inbox、spool 或自动回复状态机。
 
 ## 14. 验证记录
 
-最小可重复验证：
+在 Node.js 24.22.3 和 Harness `0.3.0-rc.2` 上，`test:harness` 使用未注册的模型和临时 Web profile。它检查七个 `host: 'independent'` 工具，验证重启后对离线会话的投递、模型选择保留和在线分叉的投递，再次重启后分别核对父会话与分叉的回执。可以用 `DSH_BIN` 指定同版本 CLI。
 
 ```sh
+pnpm install --frozen-lockfile
 pnpm test
+pnpm run test:harness
+```
+
+其他可选验证命令如下。
+
+```sh
 node scripts/verify-0.2.mjs
 node scripts/verify-0.2.mjs --with-headless   # 一次模型调用
 node scripts/verify-0.2-web.mjs

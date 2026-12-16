@@ -552,6 +552,28 @@ test('发件按当前 Zen Host 解析目标，旧记录随正确会话目录更�
   }
 })
 
+test('session_send_message 在两处 relay 卡片都按独立会话跳转，不显示子代理标签', async () => {
+  const h = await harness('native-session-relay', { currentChat: true, sessions: { 'peer-id': { displayTitle: '独立会话' } } })
+  try {
+    h.client.apply(h.ctx)
+    const message = {
+      source: { kind: 'agent-message', form: 'relay', senderSessionId: 'peer-id' },
+      content: [{ type: 'text', text: 'Session peer-id sent a message: ' }, { type: 'text', text: '请复核。' }],
+    }
+    for (const slot of ['conversation.chat.turn-trigger.relay', 'conversation.chat.context.relay']) {
+      const tree = renderRelay(h, slot, { sessionId: 'local', message, waking: false })
+      assert.match(textOf(tree), /独立会话 发来消息/)
+      assert.match(textOf(tree), /请复核。/)
+      assert.doesNotMatch(textOf(tree), /子 Agent|Session peer-id/)
+      const [link] = findNodes(tree, node => node.props.role === 'link')
+      link.props.onClick()
+      assert.equal(h.opened.at(-1), 'peer-id')
+    }
+  } finally {
+    await h.restore()
+  }
+})
+
 test('原生 relay 共用卡片并按持久发送方 ID 跳转，展开保留真实正文', async () => {
   const source = { kind: 'agent-message', form: 'relay', senderSessionId: 'child-id' }
   const openedAside = []

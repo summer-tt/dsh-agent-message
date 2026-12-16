@@ -18,6 +18,10 @@ In DeepSeek Harness, a single process hosts multiple Agent sessions at once. Thi
 
 Typical scenarios: an orchestrator Agent dispatching work to a developer Agent, two Agents collaborating in a relay, a main session sending instructions to a test session, or a supervisor Agent watching over several workers.
 
+## Native session messaging and this plugin
+
+Harness 0.3 Web disables `session_send_message` by default. When enabled, it sends text to an ordinary session on the same Host and returns a message ID. The plugin provides delivery modes, image selection, cross-Host creation and text delivery, and receipt lookup after restart. Both tools can coexist. Incoming cards distinguish native peer sessions from subagents. `check_delivery` recognizes only messages delivered by this plugin.
+
 ## Features
 
 | Capability | Description |
@@ -58,14 +62,12 @@ Standalone message rows require the Harness relay slots and standalone placement
 dsh plugin --profile web add dsh-agent-message
 ```
 
-It self-registers on install; no extra configuration is needed.
-
-Compatibility: Node.js 24 and DeepSeek Harness `>=0.2.2-rc.1 <0.3.0` (bundling `@deepseek-ai/schemastery` `>=3.19.0`). Session-log reads and receipt attribution use the host's public `observeSession()`/`ownEvents()`/`inheritedEventCount` inheritance boundary and fall back only when the host exposes the older `readSession()` alone; plugin settings are Host `Config` fields marked `.volatile()`, and the form is rendered by the plugin page's component row into the Harness settings document. Verified against Node.js `24.x` and Harness `0.2.2-rc.1`.
+This fork requires Node.js `^24.22.3 || >=26.13.1` and Harness `>=0.3.0-rc.1 <0.4.0`. Delivery and receipts have been verified in an isolated `0.3.0-rc.2` Web profile. Keep a compatible `1.6.5` build on Harness 0.2.2. The npm command above installs upstream. Use the corresponding Git revision or a local package for the fork features.
 
 ### Option 2: Install from GitHub
 
 ```sh
-dsh plugin --profile web add github:GengDaPeng/dsh-agent-message
+dsh plugin --profile web add github:summer-tt/dsh-agent-message
 ```
 
 ### Option 3: Just tell your Agent
@@ -74,7 +76,7 @@ Open any DSH session and send it this message:
 
 > Help me install the cross-session communication plugin by running: `dsh plugin --profile web add dsh-agent-message`
 
-The Agent will run this command via bash; once installed it auto-mounts and is immediately available to all sessions.
+Follow the plugin manager’s instructions to restart the Web profile after installation.
 
 ### What happens automatically after install
 
@@ -110,13 +112,13 @@ Delivery paths of `send_agent_message`:
 
 - **Default online delivery.** The Host looks up the target through the `agents` registry. It calls `steer()` for a running target to intervene at the earliest available step boundary. It calls `followup()` for an idle target to queue an independent turn.
 - **Explicit mode.** Use `followup` to queue an independent turn or `inject` to add context for the next step without interrupting the current task. Explicit `steer` accepts loaded targets. `inject` requires a running target. Offline targets only support `followup`.
-- **Ordinary offline message**. The plugin checks the target with `sessionQuery.observeSession()` and calls `sessionController.resolveAgent()`. Core shares concurrent resumes and manages the Agent lifetime. Before `followup()`, the plugin checks that the same Agent is still loaded, eligible and unarchived. Local delivery uses `agents.resume()` only on Hosts without the `sessionController` service. The plugin releases those handles on unload. If the service exists but its API is unavailable, the resume fails.
+- **Ordinary offline message**. The plugin calls `sessionController.resolveAgent()`. Core shares concurrent resumes, preserves the recorded model selection and manages the Agent lifetime. Cancellation stops the caller waiting and leaves the shared resume running. Before `followup()`, the plugin checks that the same Agent is still loaded, eligible and unarchived. Local delivery uses `agents.resume()` only on Hosts without the `sessionController` service. The plugin releases those handles on unload. If the service exists but its API is unavailable, the resume fails.
 
-Session enumeration, batched titles, and offline log reads use Harness's `sessionQuery.listSessions()`, `readTitleSnapshots()`, and `observeSession()` respectively. `SessionId` is the only address; `parentSession` records fork lineage only, and only `origin: subagent` identifies an actual subagent. The plugin does not scan `sessionPersistence` directly to rebuild a parallel session directory. `observeSession()` is used because it returns the session header, the exact inheritance boundary, and events together, and it can read forked sessions; the older `readSession()` throws on forked sessions in the current host (the seed must equal the inherited prefix), so it remains only as a fallback when the former is unavailable.
+The plugin uses `sessionQuery.listSessions()` and `readTitleSnapshots()` to discover sessions. The address is always the `SessionId`. `parentSession` records lineage. Only `origin: subagent` marks a subagent. For offline logs and image provenance, the plugin reads `data.readEvents()` through the cursor of `observeSession()` and releases the observation. It falls back to `readSession()` if observations are unavailable.
 
 After `send_agent_message` submits the native message to the target Inbox, it immediately returns `accepted` with the native `messageId`; both the terse tool result and the full tool card show a selectable `messageId` for copying, while the complete result also stays in tool presentation metadata. `check_delivery` then derives `pending` (still queued), `claimed` (claimed by a turn), `discarded` (cancelled), or `unknown` from Inbox events on demand. `claimed` is transport evidence only: it does not prove that the message was read, answered, or completed. Pre-admission failure remains a Harness tool error and writes nothing to the target Inbox. Runtime state is reported separately as `targetRuntimeStatus`, so unrelated Agent activity never changes the message state. A known `messageId` remains queryable from the target Inbox log after a process restart.
 
-Local and cross-Host queries replay the entire Inbox history to preserve queue positions. Only an insertion in the target session’s **own** history can establish a receipt. If a fork inherits A and then receives B, removing A leaves B pending. A lookup for A or for a message from another sender returns `unknown`. Queries use `Session.snapshotEvents()` online and a stored snapshot offline, with `inheritedEventCount` or the legacy `header.seedLength` as the boundary. An indeterminate boundary causes an explicit error.
+Local and cross-Host queries replay the entire Inbox history to preserve queue positions. Only an insertion in the target session’s **own** history can establish a receipt. If a fork inherits A and then receives B, removing A leaves B pending. A lookup for A or for a message from another sender returns `unknown`. Queries use `Session.readEvents(0, seq)` online and a stored snapshot offline, with `inheritedEventCount` or the legacy `header.seedLength` as the boundary. An indeterminate boundary causes an explicit error.
 
 Every cross-session message is created by Harness `createUserMessage()`, and `UserMessage.id` is its only message identity. Its source always uses `kind: dsh-agent-message` and `form: relay`, plus the protocol version, sender/target Session ids, and display title. Because current Harness model requests do not expand custom source fields, the Host also writes a minimal `<dsh-agent-message>` header containing only `senderSessionId` on the first body line. The typed source is the durable/UI truth; the header is only the model-visible projection needed for reply addressing. The plugin registers no global system prompt; send admission lives only in the `send_agent_message` tool contract. The Client only projects relay as a visible Agent message card and never rewrites an Agent message as human `user` provenance.
 
@@ -147,6 +149,7 @@ After editing the preview module, run `pnpm build:client` to update the preview 
 
 ```sh
 pnpm test
+pnpm run test:harness
 node scripts/verify-0.2.mjs          # real host: temp-profile install + --dump-config composition check (no model call)
 node scripts/verify-0.2.mjs --with-headless   # additionally runs one real session to prove the tools are registered
 node scripts/verify-0.2-web.mjs      # real host: boot a temp Web profile and verify the client asset
@@ -155,6 +158,8 @@ DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs
 DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs --history-pressure
 pnpm peers check
 ```
+
+`pnpm run test:harness` installs the packaged plugin in a temporary Web profile. It checks cold delivery, delivery to a live fork, and receipts after restart using an unregistered model. Set `DSH_BIN` to a local CLI matching the `dsh-tools` version to skip downloading the CLI.
 
 `pnpm test` covers the Host/Client contracts and source-level boundaries. Both `verify-0.2` scripts use the bundled `dsh` CLI with temporary `dsh-msg-*` profiles. Set `DSH_HOME` to use a separate test directory. `--with-headless` spends one model call. `test:web-smoke` requires `dsh` on PATH and a configured Web Profile. `verify-image-relay.mjs` uses a built Core with image preflight, Playwright Chromium, a temporary profile, synthetic images, and a loopback model endpoint. The history-pressure case also checks the Core offload event and resulting model-side placeholders. See the [architecture validation record](./docs/architecture-v2.md#14-验证记录) for real interaction coverage.
 

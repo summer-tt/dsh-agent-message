@@ -67,7 +67,7 @@ export function previewForBody(body, imageCount = 0, maxGraphemes = defaultMaxGr
 /**
  * Read the durable content of a relay for display. The native sender address is a label.
  * @param {{ source?: { kind?: string, form?: string, senderSessionId?: string }, content?: readonly object[] }} message
- * @returns {{ body: string, images: object[], senderAddress: string | undefined }}
+ * @returns {{ body: string, images: object[], senderAddress: string | undefined, nativeSession: boolean }}
  */
 export function relayDisplayContent({ source, content }) {
   const parts = Array.isArray(content) ? content : []
@@ -77,6 +77,10 @@ export function relayDisplayContent({ source, content }) {
   const text = []
   const images = []
   let senderAddress
+  // session_send_message shares the subagent source kind. Only its exact,
+  // separately encoded attribution block identifies a native peer relay.
+  const nativeSession = kind === 'agent-message' && parts[0]?.type === 'text' &&
+    parts[0].text === `Session ${senderSessionId} sent a message: `
   for (const [index, part] of parts.entries()) {
     if (part?.type === 'image' && typeof part.attachment?.attachmentId === 'string' && part.attachment.attachmentId) {
       images.push({ attachment: part.attachment })
@@ -84,10 +88,11 @@ export function relayDisplayContent({ source, content }) {
     if (part?.type !== 'text' || typeof part.text !== 'string') continue
     // Core's native sender attribution occupies its own first text block.
     if (index === 0 && kind === 'agent-message') {
+      if (nativeSession) continue
       senderAddress = nativeSenderAddress(part.text, senderSessionId)
       if (senderAddress !== undefined) continue
     }
     text.push(index === 0 && kind === 'dsh-agent-message' ? peerRelayBody(part.text, senderSessionId) : part.text)
   }
-  return { body: text.join('\n'), images, senderAddress }
+  return { body: text.join('\n'), images, senderAddress, nativeSession }
 }

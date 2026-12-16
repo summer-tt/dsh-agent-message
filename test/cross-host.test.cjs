@@ -154,7 +154,11 @@ function makeHost(profileDir) {
         const stored = sessions.get(id)
         return stored && { session: stored.header, events: stored.events, inheritedEventCount: stored.inheritedEventCount }
       },
-      ownEventsOf: (session) => session.ownEvents?.() ?? session.events.slice(session.inheritedEventCount),
+      ownEventsOf: async (session) => {
+        const events = session.ownEvents?.() ?? session.events.slice(session.inheritedEventCount)
+        await controls.afterRead?.(session)
+        return events
+      },
       assertTargetAvailable: () => {},
       titleOf: (agent) => agent.title,
       reservePairSend: () => {
@@ -269,6 +273,21 @@ test('wrong peer keys and inaccessible targets are rejected before persistence r
   host.controls.beforeResolve = () => { host.allowed.allowResume = false }
   assert.equal((await host.remote('send', sendPayload)).code, 'RESUME_DISABLED')
   assert.equal(host.counters.enqueue, 0)
+})
+
+test('an asynchronous read of an empty session cannot admit the first task over concurrent work', async () => {
+  const host = makeHost()
+  let reads = 0
+  host.controls.afterRead = session => {
+    if (++reads !== 2) return
+    session.events.push({ type: 'turn/start', seq: 0 })
+    session.seq = session.events.length
+  }
+  assert.equal((await host.remote('create', createPayload)).code, 'REQUEST_CONFLICT')
+  assert.equal(host.counters.enqueue, 0)
+  assert.equal(host.counters.reserve, 0)
+  assert.equal((await host.remote('create', createPayload)).code, 'REQUEST_CONFLICT')
+  assert.equal(host.counters.create, 1)
 })
 
 test('create retries recover partial attach and survive restart using the same session and message', async () => {

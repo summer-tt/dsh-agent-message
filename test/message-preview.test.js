@@ -93,6 +93,19 @@ test('strips only the native relay’s first complete sender block', () => {
   })
 })
 
+test('recognizes only the matching native session attribution and preserves literal body text', () => {
+  const prefix = `Session ${senderSessionId} sent a message: `
+  const message = { source: nativeSource, content: [text(prefix), text(prefix + 'Hello')] }
+  const parsed = relayDisplayContent(message)
+  assert.equal(parsed.nativeSession, true)
+  assert.equal(parsed.body, prefix + 'Hello')
+  for (const source of [peerSource, { ...nativeSource, senderSessionId: 'other' }, { kind: 'user' }]) {
+    const literal = relayDisplayContent({ ...message, source })
+    assert.equal(literal.nativeSession, false)
+    assert.equal(literal.body, prefix + '\n' + prefix + 'Hello')
+  }
+})
+
 test('leaves parsed outbound bodies intact and keeps the caller’s image count', () => {
   const body = 'Agent lead sent a message: this is part of the body. Next.'
   assert.deepEqual(previewForBody(body, 2), { text: 'Agent lead sent a message: this is part of the body.', imageCount: 2 })

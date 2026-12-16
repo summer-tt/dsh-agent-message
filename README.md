@@ -18,6 +18,10 @@
 
 典型场景：编排者 Agent 给开发 Agent 派活、两个 Agent 协作接力、主会话给测试会话发指令、监督者 Agent 盯梢多个 worker。
 
+## 原生发信工具和插件的适用范围
+
+Harness 0.3 Web 默认关闭 `session_send_message`。启用后，该工具可向同一 Host 的普通会话发送文本并返回消息 ID。插件保留自己的投递方式、图片选择、跨 Host 创建与文本投递、重启后回执查询。两者可以同时使用。收件卡片会将原生独立会话与子代理分开显示，`check_delivery` 只确认本插件投递的消息。
+
 ## 功能
 
 | 能力 | 说明 |
@@ -59,14 +63,12 @@
 dsh plugin --profile web add dsh-agent-message
 ```
 
-装完即自动注册，无需任何额外配置。
-
-兼容范围：Node.js 24、DeepSeek Harness `>=0.2.2-rc.1 <0.3.0`（随附 `@deepseek-ai/schemastery` `>=3.19.0`）。Host 会话读取与回执归属走公开的 `observeSession()` / `ownEvents()` / `inheritedEventCount` 继承边界，仅在宿主只提供旧 `readSession()` 时回退；插件配置是 Host `Config` 的 `.volatile()` 字段，表单由插件页组件行渲染并写入 Harness settings 文档。已对 Node.js `24.x` 与 Harness `0.2.2-rc.1` 做真机验证。
+本 fork 要求 Node.js `^24.22.3 || >=26.13.1`，支持 Harness `>=0.3.0-rc.1 <0.4.0`。已在 `0.3.0-rc.2` 的隔离 Web profile 验证会话投递和回执。仍在使用 Harness 0.2.2 时，请保留兼容的 `1.6.5` 系列。上面的 npm 命令安装上游版本。如需本 fork 的功能，请使用对应的 Git 版本或本地打包文件。
 
 ### 方式二：从 GitHub 安装
 
 ```sh
-dsh plugin --profile web add github:GengDaPeng/dsh-agent-message
+dsh plugin --profile web add github:summer-tt/dsh-agent-message
 ```
 
 ### 方式三：直接发给你的 Agent
@@ -75,7 +77,7 @@ dsh plugin --profile web add github:GengDaPeng/dsh-agent-message
 
 > 帮我安装跨会话通信插件，执行：`dsh plugin --profile web add dsh-agent-message`
 
-Agent 会用 bash 执行这条命令，装完自动挂载、所有会话立即可用。
+安装后按插件管理器的提示重启对应的 Web profile。
 
 ### 装完自动发生了什么
 
@@ -111,13 +113,13 @@ Agent 会用 bash 执行这条命令，装完自动挂载、所有会话立即�
 
 - **默认在线投递**。Host 通过 `agents` 注册表查询目标。目标正在运行时调用 `steer()`，在最近可处理的步骤边界介入。目标空闲时调用 `followup()`，排入独立的新 turn。
 - **显式选择模式**。要求排入独立的新 turn 时指定 `followup`。只补充下一步上下文时指定 `inject`。已加载的目标可以使用 `steer`，只有运行中的目标可以使用 `inject`。离线目标只支持 `followup`。
-- **离线普通消息**。插件通过 `sessionQuery.observeSession()` 校验目标，再调用 `sessionController.resolveAgent()`。Core 合并并发恢复请求并管理 Agent 的生命周期。插件在 `followup()` 前复查目标是否仍已加载、未归档且允许接收消息。仅当 Host 未组合 `sessionController` 服务时，本地投递才使用 `agents.resume()`，插件卸载时释放自己持有的 handle。若服务存在但接口不可用，插件停止恢复。
+- **离线普通消息**。插件通过 `sessionController.resolveAgent()` 恢复目标。Core 合并并发恢复请求，保留已记录的模型选择并管理 Agent 的生命周期。取消发送会立即停止等待，不会撤回其他调用共享的恢复操作。插件在 `followup()` 前复查目标是否仍已加载、未归档且允许接收消息。仅当 Host 未组合 `sessionController` 服务时，本地投递才使用 `agents.resume()`，插件卸载时释放自己持有的 handle。若服务存在但接口不可用，插件停止恢复。
 
-会话枚举、批量标题和离线日志读取分别使用 Harness 的 `sessionQuery.listSessions()`、`readTitleSnapshots()` 与 `observeSession()`。`SessionId` 是唯一地址；`parentSession` 只记录分叉血缘，只有 `origin: subagent` 才会被识别为真实子代理。插件不直接扫描 `sessionPersistence` 重建另一份会话目录。选择 `observeSession()` 是因为它同时给出会话头、精确继承边界与事件，且能读取分叉会话；旧的 `readSession()` 在当前宿主上对分叉会话会直接抛错（种子必须等于继承前缀），仅作为宿主未提供前者时的回退。
+插件通过 `sessionQuery.listSessions()` 和 `readTitleSnapshots()` 查找会话。`SessionId` 是唯一地址。`parentSession` 只记录分叉血缘，只有 `origin: subagent` 才标识子代理。离线日志和图片来源优先使用 `observeSession()`，在观察游标范围内用 `data.readEvents()` 读取，随后释放观察对象。缺少观察接口时使用 `readSession()`。
 
 `send_agent_message` 成功把原生消息提交给目标 Inbox 后立即返回 `accepted` 和该消息的原生 `messageId`；精简工具结果和完整工具卡片都会显示可选择复制的 `messageId`，完整结果同时保留在工具呈现元数据中。`check_delivery` 根据 Inbox 事件按需返回 `pending`（仍在排队）、`claimed`（已被某轮认领）、`discarded`（被取消）或 `unknown`。`claimed` 只是传输证据，不表示已读、回复或任务完成。接纳前失败由 Harness 工具错误表示，不写入目标 Inbox。目标是否正在运行通过独立的 `targetRuntimeStatus` 返回，不把 Agent 的整体运行状态误当成某条消息正在处理。指定 `messageId` 时可从目标现有 Inbox 日志恢复状态，因此进程重启后仍可查询。
 
-本地和跨 Host 查询都按完整 Inbox 历史重放队列位置。只有目标会话**自有**的插入事件可以证明消息归属，来源不符或仅从父会话继承的消息返回 `unknown`。例如，分叉继承消息 A 后又收到 B，移除 A 时 B 仍在排队。在线查询使用 `Session.snapshotEvents()`，离线查询使用会话快照。两者都按 `inheritedEventCount` 区分自有事件，兼容旧版 `header.seedLength`。无法确定继承边界时，查询会明确报错。
+本地和跨 Host 查询都按完整 Inbox 历史重放队列位置。只有目标会话**自有**的插入事件可以证明消息归属，来源不符或仅从父会话继承的消息返回 `unknown`。例如，分叉继承消息 A 后又收到 B，移除 A 时 B 仍在排队。在线查询使用 `Session.readEvents(0, seq)`，离线查询使用会话快照。两者都按 `inheritedEventCount` 区分自有事件，兼容旧版 `header.seedLength`。无法确定继承边界时，查询会明确报错。
 
 所有跨会话消息都由 Harness `createUserMessage()` 创建，`UserMessage.id` 是唯一消息身份。`source.kind` 固定为 `dsh-agent-message`，`form` 固定为 `relay`，并携带协议版本、发送/目标 Session 和显示标题。由于当前 Harness 不会把自定义 source 字段展开给模型，Host 还会在正文首行写入只含 `senderSessionId` 的最小 `<dsh-agent-message>` 协议头；source 是持久化/UI 真相，协议头只是回复寻址所需的模型可见投影。插件不注册全局系统提示词，发送准入只存在于 `send_agent_message` 的工具合同中。Client 只把 relay 投影为可见的 Agent 消息卡片，不会反向把 Agent 消息伪装成人类 `user` 来源。
 
@@ -148,6 +150,7 @@ dsh-agent-message/
 
 ```sh
 pnpm test
+pnpm run test:harness
 node scripts/verify-0.2.mjs          # 真机：临时 profile 安装 + --dump-config 组合校验（无模型调用）
 node scripts/verify-0.2.mjs --with-headless   # 追加一次真实会话，验证工具注册可用
 node scripts/verify-0.2-web.mjs      # 真机：临时 Web profile 启动 + Client 资源校验
@@ -156,6 +159,8 @@ DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs
 DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs --history-pressure
 pnpm peers check
 ```
+
+`pnpm run test:harness` 在临时 Web profile 中安装打包产物，验证离线恢复、在线分叉投递和重启后的回执归属。它使用未注册的测试模型，无需网关账号。可用 `DSH_BIN` 指定与 `dsh-tools` 同版本的本地 CLI，否则会下载对应版本。
 
 `pnpm test` 覆盖 Host/Client 合同与源码边界。两个 `verify-0.2` 脚本都使用本机捆绑的 `dsh` CLI 和临时 profile（`dsh-msg-*`），可以通过 `DSH_HOME` 指定独立的测试目录。`--with-headless` 会消耗一次模型调用。`test:web-smoke` 需要本机 `dsh` 已在 PATH 且配置 Web Profile。`verify-image-relay.mjs` 需要已构建且含图片预检接口的 Core，以及 Playwright Chromium。它使用临时 profile、无业务内容的测试图片和仅监听回环地址的测试模型。历史压力用例还验证 Core 的卸载事件和模型收到的占位文字。真实交互验收记录见 [`docs/architecture-v2.md`](./docs/architecture-v2.md#14-验证记录)。
 
