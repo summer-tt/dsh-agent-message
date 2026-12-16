@@ -2,7 +2,7 @@
 
 [English](./README.en.md) | 中文
 
-> 让 DeepSeek Harness 中的独立 Agent 会话互发消息。在已配置授权的 Zen peer 之间，也可以创建远端会话并互发文本。
+> 让 DeepSeek Harness 中的独立 Agent 会话互发消息。通过 Zen 认证的 peer 可以在所有工作区创建远端会话、互发文本和恢复离线会话。
 
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
 
@@ -162,38 +162,25 @@ pnpm peers check
 
 `pnpm run test:harness` 在临时 Web profile 中安装打包产物，验证离线恢复、在线分叉投递和重启后的回执归属。它使用未注册的测试模型，无需网关账号。可用 `DSH_BIN` 指定与 `dsh-tools` 同版本的本地 CLI，否则会下载对应版本。
 
+将 `DSH_ZEN_ROOT` 设为已构建的 Zen Remote 仓库根目录，再运行 `pnpm run test:harness`，可以用真实签名握手验证跨 Host 离线投递、去重和回执。测试分别覆盖无授权配置和保留旧 `crossHostGrants` 的 profile。
+
 `pnpm test` 覆盖 Host/Client 合同与源码边界。两个 `verify-0.2` 脚本都使用本机捆绑的 `dsh` CLI 和临时 profile（`dsh-msg-*`），可以通过 `DSH_HOME` 指定独立的测试目录。`--with-headless` 会消耗一次模型调用。`test:web-smoke` 需要本机 `dsh` 已在 PATH 且配置 Web Profile。`verify-image-relay.mjs` 需要已构建且含图片预检接口的 Core，以及 Playwright Chromium。它使用临时 profile、无业务内容的测试图片和仅监听回环地址的测试模型。历史压力用例还验证 Core 的卸载事件和模型收到的占位文字。真实交互验收记录见 [`docs/architecture-v2.md`](./docs/architecture-v2.md#14-验证记录)。
 
 ## 跨 Host 创建和投递
 
-两端安装含会话 RPC 的 Zen Remote 与本插件，并把 Zen Remote 加入同一 peer 网络。在接收端运行 `dsh-zen-remote peer status --profile web --json`，读取已连接对端的 `nodeId` 和 `peerFingerprint`。每个投递方向单独配置，发起会话仍需获得用户授权。以下是接收端 profile 的 `cordis.patch.yml` 示例。将示例 ID 和指纹替换为实际值。
+两端安装含会话 RPC 的 Zen Remote 与本插件，并加入同一 Zen peer 网络。接收端根据 Zen 当前已认证的在线节点及其完整指纹确认身份。每个这样的 peer 都能列出全部工作区、可用 preset 和普通未归档会话的标题、ID、状态，在任何工作区创建会话，并向所有普通未归档会话投递文本。新加入的 peer 和新建的工作区自动适用。只在相互信任的节点之间启用。发起协作仍需用户授权。
 
-```yaml
-- id: agent-message
-  config:
-    crossHostGrants:
-      - nodeId: "01234567"
-        fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        createWorkspaceIds: ["target-workspace"]
-        createPresets: ["standard"]
-        createModels:
-          - provider: magpie
-            model: workbuddy/deepseek-v4.1-flash
-            reasoningEfforts: ["high"]
-        sendSessionIds: ["target-session"]
-        sendWorkspaceIds: []
-        allowResume: false
-```
+**升级提示**　新版接收端不再提供按 peer 配置权限的选项。原有 `crossHostGrants` 整段配置（包括 `allowResume: false`）不再生效，可在升级后移除。旧版接收端仍执行自己的配置。离线恢复会启动 Agent，可能产生模型调用。
 
-- 用 `list_session_hosts` 查可用 peer，再用 `list_session_targets` 查目标允许的工作区、preset 和会话。向指定会话投递优先使用 `sendSessionIds`。`sendWorkspaceIds` 会授权该工作区内的普通未归档会话。两项都留空时拒绝投递。`allowResume` 默认关闭。
+- 用 `list_session_hosts` 查可用 peer，再用 `list_session_targets` 查工作区、preset 和会话地址。查询列表不会唤醒会话。
 - `create_session` 在当前 Host 或指定 peer 的工作区创建独立会话，首条任务使用 `followup`。`send_agent_message` 接受本地 Session ID 和远端地址 `zr~<peerNodeId>~<sessionId>`。回复使用 relay 提供的 `senderSessionId`。
-- 跨 Host 只投递文本。省略 `mode` 时，接收端在入箱前检查目标状态，运行中用 `steer`，其余用 `followup`。显式 `followup` 始终排入新一轮，恢复离线目标还需要 `allowResume`。`inject` 和图片只适用于本 Host。
-- 显式 `steer` 在最近可处理的步骤介入，也能唤醒已加载的空闲会话。可通过 `list_session_targets` 查看 `capabilities.steer`。旧版对端缺少此能力时会拒绝显式 `steer`，省略模式和显式 `followup` 仍按旧版规则排入新一轮。目标离线时请先在对端打开会话。权限不足时请核对接收端的指纹和目标授权。
-- 如需指定首轮模型，给 `create_session` 传入 `modelSelection: { provider, model, reasoningEffort? }`。`list_session_targets` 返回 `capabilities.createWithModel`，并在跨 Host 查询时返回接收端授予该 peer 的 `createModels`。`allowDefaultReasoning` 默认为 `false`，如需允许省略 `reasoningEffort`，应在对应的模型规则中显式启用。目标 Core 先校验并记录会话模型，再入箱首条任务。旧版对端继续支持省略模型的创建请求。显式模型请求在对端不支持时会报错。
+- 跨 Host 只投递文本。省略 `mode` 时，接收端在入箱前检查目标状态，运行中用 `steer`，其余用 `followup`。显式 `followup` 始终排入新一轮。目标 Host 在线、会话离线时，省略模式或使用 `followup` 都能自动恢复会话。`inject` 和图片只适用于本 Host。
+- 显式 `steer` 在最近可处理的步骤介入，也能唤醒已加载的空闲会话。离线目标和缺少 `capabilities.steer` 的旧版对端会拒绝显式 `steer`。
+- 如需指定首轮模型，给 `create_session` 传入 `modelSelection: { provider, model, reasoningEffort? }`。`list_session_targets` 返回 `capabilities.createWithModel`。目标 Core 校验 preset、模型和推理档位，记录会话模型后再接收首条任务。旧版对端继续支持省略模型的创建请求。显式模型请求在对端不支持时会报错。
 - 已有会话和新建会话的 Composer 均可用 `@` 查找本地会话与当前列表中可见的远端会话。选择同 Host 会话时插入原生会话引用。选择 Zen peer 会话时插入可用于投递的地址，选中这条地址本身不会读取对端历史。普通配对或缺少已确认路由的目标会标记为不可投递。
 - 创建和远端投递超时或取消后，使用同一个 `requestId` 和同一组参数重试。取消会停止尚未开始的投递。已创建的会话会保留，已入箱的消息仍会完成持久化校验。`check_delivery` 查询远端回执时需要 `messageId`。已入箱和已认领均不能证明任务已完成。
 - 新建会话前，接收端会在 profile 中保存请求摘要。即使首条消息尚未入箱，重试时改动正文也会返回 `REQUEST_CONFLICT`。没有 profile 的宿主只能在当前插件实例存续期间核对未完成请求。旧版留下的空会话没有摘要，仍允许按原请求恢复。
-- 创建及投递的授权无需共享会话历史。若要让另一台机器在 Zen Remote 会话列表里看到这个会话，使用 Zen Remote 的单会话分享功能。
+- 创建和投递不会共享会话历史。若要让另一台机器在 Zen Remote 会话列表里看到这个会话，使用 Zen Remote 的单会话分享功能。
 
 ## 限制
 

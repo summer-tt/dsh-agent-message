@@ -11,6 +11,35 @@ export const inject = ['agents', 'tools', 'sessionController', 'sessionQuery']
 // A deliberately unregistered provider lets the real Inbox claim messages offline.
 const selection = { provider: 'integration-offline', model: 'fixture' }
 
+// The peer uses Zen's signed transport, while the receiver uses the installed
+// plugin and real Core persistence. Only the transport between peers is in memory.
+async function verifyPeer(ctx, receiver, phase) {
+  const { connectZenPair } = await import('./zen-pair.mjs')
+  const cleanup = []
+  try {
+    const [a, b] = await connectZenPair({ after: fn => cleanup.push(fn), signal: AbortSignal.timeout(5000) }, process.env.DSH_ZEN_ROOT)
+    ctx.provide('zenRemote', b)
+    await new Promise(resolve => setImmediate(resolve))
+    const invoke = (operation, payload) => a.agentSessions.invoke(b.nodeId, operation, payload)
+    const listed = await invoke('list', {})
+    assert.equal(listed.sessions.find(row => row.id === receiver)?.state, 'offline')
+    const ids = { senderSessionId: 'session-peer', targetSessionId: receiver }
+    const payload = { ...ids, senderTitle: 'Zen', requestId: phase, content: phase, mode: 'followup' }
+    const sent = await invoke('send', payload)
+    assert.equal(sent.state, 'accepted', JSON.stringify(sent))
+    assert.equal((await invoke('send', payload)).messageId, sent.messageId)
+    const agent = ctx.agents.get(receiver)
+    assert.equal(agent.model.current()?.model, selection.model)
+    await agent.whenIdle()
+    assert.equal((await invoke('delivery', { ...ids, messageId: sent.messageId })).state, 'claimed')
+    const messages = (await agent.session.readEvents()).filter(event => event.type === 'user/message' && event.data.id === sent.messageId)
+    assert.equal(messages.length, 1)
+    assert.equal(messages[0].data.source.senderHostFingerprint, b.agentSessions.peers()[0].peerFingerprint)
+  } finally {
+    for (const close of cleanup) await close()
+  }
+}
+
 async function verify(ctx) {
   const cwd = process.env.DSH_HOME
   const state = join(cwd, 'test-sessions.json')
@@ -34,6 +63,7 @@ async function verify(ctx) {
   const { agent } = await controller.resolveAgent(sender)
   assert.ok(agent)
   assert.equal(ctx.agents.get(receiver), undefined)
+  if (phase === 'peer' || phase === 'peer-legacy') return verifyPeer(ctx, receiver, phase)
 
   async function call(name, args) {
     const { results } = await ctx.tools.execute({

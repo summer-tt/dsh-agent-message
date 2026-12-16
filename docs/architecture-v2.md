@@ -6,7 +6,7 @@
 >
 > 本次修订：2026-12-16（Harness `0.3.0-rc.2` 适配）
 >
-> 范围：独立 Session 之间的引用、消息投递与传输诊断，含经 Zen 授权的跨 Host 文本投递。
+> 范围：独立 Session 之间的引用、消息投递与传输诊断，含经 Zen 认证的跨 Host 文本投递。
 
 ## 1. 设计结论
 
@@ -22,7 +22,7 @@
 6. 本地投递省略模式时，运行中的目标用 `steer`，空闲或离线的目标用 `followup`。
 7. 一次通信不得归档、卸载、隐藏或以其他方式改变目标 Session 的产品属性；
 8. 回执只证明传输事实，不证明目标任务已完成；
-9. 跨 Host 支持经 Zen 认证和授权的文本 `steer` 和 `followup`。`inject` 和图片仅支持本地投递。
+9. 经 Zen 认证的在线 peer 可在全部工作区创建会话，并向全部普通未归档会话投递文本。`inject` 和图片仅支持本地投递。
 
 这份架构优先服从 Harness 的公开对象和生命周期。无法通过公开 seam 稳定实现的能力，不进入当前核心合同。
 
@@ -222,7 +222,9 @@ Relay 使用 Harness 原生 `UserMessage`：
 
 跨 Host 使用 Zen 的 `list` 和 `send`。显式 `steer` 先检查 `capabilities.steer`，再将正文放入 `steerContent` 并省略 `content`，确保即使接收端在两次调用之间退回旧版，也会因缺少正文而拒绝请求。新发送端把省略的工具参数编码为 `mode: "auto"`。旧发送端没有模式字段，接收端保留其 `followup` 语义。
 
-接收端在目标会话的串行队列中复核授权和 Agent 实例。显式 `steer` 不会触发离线恢复。请求摘要区分自动选择和两种显式模式，`followup` 兼容原摘要。消息 ID 的计算方式保持不变。重试以首次入箱记录确定实际模式，即使目标已离线也可核对持久回执。Core 在取消中的 turn 不再接收新输入时可能将唤醒消息排入 `next-turn`，此时回执显示 `followup`。
+接收端将 Zen RPC 提供的节点 ID 和完整指纹与当前在线 peer 核对。所有通过认证的 peer 都能发现工作区、可用 preset 和普通未归档会话，无需逐个配置。Core 负责校验创建请求中的 preset 和模型。查询回执仍须匹配原发送节点指纹和发送会话。会话历史分享沿用 Zen 自己的规则。
+
+接收端在目标会话的串行队列中复核 peer 身份和 Agent 实例。新消息省略模式或指定 `followup` 时可自动恢复离线会话。显式 `steer` 不会触发离线恢复。请求摘要区分自动选择和两种显式模式，`followup` 兼容原摘要。消息 ID 的计算方式保持不变。重试以首次入箱记录确定实际模式，即使目标已离线也可核对持久回执。Core 在取消中的 turn 不再接收新输入时可能将唤醒消息排入 `next-turn`，此时回执显示 `followup`。
 
 ## 8. Cold Session 与生命周期
 
@@ -254,7 +256,7 @@ stateDiagram-v2
 - 无 controller 时，最后一条 `agent-preset/selected` 决定当前 preset。没有选择事件时使用会话头的 `agentPreset`，两者都没有时由 `agentPresets.mount()` 选择默认值。无 preset 服务的 Host 只能自行恢复未记录 preset 的会话。已记录的 preset 损坏或无法挂载时拒绝恢复。
 - 在插件目录运行 `DSH_ZEN_ROOT=/path/to/zen node scripts/isolated-tests.mjs --zen` 验证两端的取消、卸载与重试。测试加载指定 Zen 构建的 `PeerMux` 和 RPC，在内存中转发加密帧，分别启动两个 Agent Message 实例。Core 的 Agent 和持久存储使用测试替身。
 - 卸载期间停止新的投递。Zen 提供 `request.signal` 时，取消排队中的请求，并在恢复或创建结束后复查取消状态。
-- 跨 Host 发送和幂等创建以 `readEvents(inheritedEventCount, seq)` 读取自有事件来去重。异步读取结束后，入箱前再检查授权、归档和 Agent 身份。若空会话在校验期间有新事件，首条消息暂不入箱，调用方可以用原 `requestId` 和参数重试。
+- 跨 Host 发送和幂等创建以 `readEvents(inheritedEventCount, seq)` 读取自有事件来去重。异步读取结束后，入箱前再检查 peer 身份、归档和 Agent 身份。若空会话在校验期间有新事件，首条消息暂不入箱，调用方可以用原 `requestId` 和参数重试。
 - 已入箱的消息继续持久化并回读校验。插件和 Zen 注册各自等待已接纳的请求结束，再完成卸载。对同一目标的写入保持串行，重试使用原 `requestId` 和参数。
 - 调用 Core 创建会话前，先按确定性的会话 ID 保存请求摘要、preset 和工作区路径。未配置 profile 时，未完成的普通创建请求只在当前插件实例的生命周期内保留摘要。无预留的旧版普通会话仍可按原规则重试。
 - 正常通信必须保持 Session 在侧边栏、`@` 列表和 Harness store 中可见。

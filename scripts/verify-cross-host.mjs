@@ -41,9 +41,7 @@ const closeTag = '</dsh-agent-message>'
 const startText = 'Cross-host fixture: create a session on B and check delivery.'
 const createText = 'Cross-host fixture: reply to A using senderSessionId from this relay.'
 const replyText = 'Cross-host fixture: B replied to A using the relay header.'
-const deniedCreateText = 'Cross-host fixture: denied creation.'
-const deniedSendText = 'Cross-host fixture: denied delivery.'
-const deniedWakeText = 'Cross-host fixture: authorized target with resume disabled.'
+const wakeText = 'Cross-host fixture: resume an offline session in a different workspace.'
 const coldReceiptId = 'fixture-cold-receipt-probe'
 const senderTitle = 'FixtureAlphaSource'
 const localTitle = 'FixtureLocalReference'
@@ -124,7 +122,7 @@ function modelEndpoint(state, failures) {
   const calls = new Set()
   async function choose(body) {
     const user = body.messages.findLast(message => message.role === 'user'
-      && ([startText, createText, replyText, mentionPrompt].some(marker => textOf(message).endsWith(marker))
+      && ([startText, createText, replyText, wakeText, mentionPrompt].some(marker => textOf(message).endsWith(marker))
         || textOf(message).includes('[DSH session target:')))
     const text = textOf(user)
     const explicitRequest = testExplicitModel && (text.endsWith(`\n\n${createText}`) || text.includes('[DSH session target:'))
@@ -172,30 +170,33 @@ function modelEndpoint(state, failures) {
       const [receipt] = result('receipt').entries
       assert.equal(receipt.state, 'claimed')
       assert.equal(receipt.messageId, created.messageId)
-      if (!tool('denied_create')) return call('denied_create', 'create_session', {
-        ...args, workspaceId: state.B.deniedWorkspaceId, requestId: 'fixture-denied-create', content: deniedCreateText,
+      if (!tool('missing_create')) return call('missing_create', 'create_session', {
+        ...args, workspaceId: 'missing-workspace', requestId: 'fixture-missing-create',
       })
-      assert.match(textOf(tool('denied_create')), /FORBIDDEN/)
-      if (!tool('denied_send')) return call('denied_send', 'send_agent_message', {
-        to: `zr~${state.B.nodeId}~${state.B.deniedSessionId}`, requestId: 'fixture-denied-send', content: deniedSendText,
-      })
-      assert.match(textOf(tool('denied_send')), /FORBIDDEN/)
+      assert.match(textOf(tool('missing_create')), /NOT_FOUND/)
       const coldTarget = `zr~${state.B.nodeId}~${state.B.coldSessionId}`
       const probe = { to: coldTarget, messageId: coldReceiptId }
       if (!tool('cold_before')) return call('cold_before', 'check_delivery', probe)
       assert.equal(result('cold_before').entries[0].targetRuntimeStatus, 'offline')
-      if (!tool('denied_wake')) return call('denied_wake', 'send_agent_message', {
-        to: coldTarget, requestId: 'fixture-denied-wake', content: deniedWakeText,
+      if (!tool('cold_send')) return call('cold_send', 'send_agent_message', {
+        to: coldTarget, requestId: 'fixture-wake', content: wakeText,
       })
-      assert.match(textOf(tool('denied_wake')), /RESUME_DISABLED/)
-      if (!tool('cold_after')) return call('cold_after', 'check_delivery', probe)
-      assert.equal(result('cold_after').entries[0].targetRuntimeStatus, 'offline')
+      assert.match(textOf(tool('cold_send')), /目标收件箱已接纳/)
+      if (!tool('cold_after')) {
+        const [row] = await waitFor('B claims cold delivery', async () => {
+          const rows = matchingRelays(await state.B.readLogs(), wakeText)
+          return rows.length === 1 && rows[0].events.some(e => e.type === 'user/message' && e.data.id === rows[0].message.id) && rows
+        })
+        return call('cold_after', 'check_delivery', { to: coldTarget, messageId: row.message.id })
+      }
+      assert.equal(result('cold_after').entries[0].state, 'claimed')
       return { content: finishA }
     }
+    if (text.endsWith(`\n\n${wakeText}`)) return { content: 'CROSS_HOST_RESUMED' }
     if (text.endsWith(`\n\n${createText}`)) {
       const { senderSessionId } = relayHeader(user, createText)
       assert.equal(senderSessionId, `zr~${state.A.nodeId}~${state.A.sessionId}`)
-      const args = { to: senderSessionId, content: replyText, requestId: replyKey }
+      const args = { to: senderSessionId, content: replyText, requestId: replyKey, mode: 'followup' }
       if (!tool('send_first')) return call('send_first', 'send_agent_message', args)
       lost('send_first', replyKey)
       if (!tool('send_retry')) {
@@ -251,7 +252,7 @@ function modelEndpoint(state, failures) {
 }
 
 // This plugin runs only in the generated profiles. Bootstrap uses the real
-// Core services to generate Workspace/Session identities before configuring grants.
+// Core services to persist workspace and session identities before restart.
 const bridgeCode = `
 import { readFile, writeFile } from 'node:fs/promises'
 import { hostname } from 'node:os'
@@ -270,9 +271,8 @@ export function apply(ctx) {
         setup.workspaceId = (await registry.create(plan.workspace)).id
         if (plan.label === 'B') {
           const controller = scope.get('sessionController')
-          setup.deniedWorkspaceId = (await registry.create(plan.deniedWorkspace)).id
-          setup.deniedSessionId = (await controller.create({ workspaceId: setup.deniedWorkspaceId })).sessionId
-          await controller.rename({ sessionId: setup.deniedSessionId, title: ${JSON.stringify(localTitle)} })
+          const local = await controller.create({ workspaceId: setup.workspaceId })
+          await controller.rename({ sessionId: local.sessionId, title: ${JSON.stringify(localTitle)} })
           const coldWorkspace = await registry.create(plan.coldWorkspace)
           setup.coldSessionId = (await controller.create({ workspaceId: coldWorkspace.id })).sessionId
           await controller.rename({ sessionId: setup.coldSessionId, title: 'Cold fixture Session' })
@@ -426,13 +426,12 @@ async function prepareProfile(root, label, installRoot, zenRoot, modelOrigin, pe
   const profile = join(dshHome, 'profiles', profileName)
   const modules = join(profile, 'node_modules')
   const workspace = join(root, `Workspace-${label}`)
-  const deniedWorkspace = join(root, 'Unauthorized-Workspace')
   const coldWorkspace = join(root, 'Cold-Workspace')
   const sessions = join(dshHome, 'sessions')
   const cliManifest = createRequire(join(installRoot, 'package.json')).resolve('@deepseek-ai/dsh/package.json')
   const cliPackage = JSON.parse(await readFile(cliManifest, 'utf8'))
   assert.equal(cliPackage.name, '@deepseek-ai/dsh')
-  await Promise.all([workspace, deniedWorkspace, coldWorkspace, modules].map(path => mkdir(path, { recursive: true })))
+  await Promise.all([workspace, coldWorkspace, modules].map(path => mkdir(path, { recursive: true })))
   const srcs = [pluginRoot, zenRoot]
   const dependencies = {}
   for (const src of srcs) {
@@ -474,7 +473,7 @@ async function prepareProfile(root, label, installRoot, zenRoot, modelOrigin, pe
     readPatch: () => peer ? peer.readText(join(profile, 'cordis.patch.yml')) : readFile(join(profile, 'cordis.patch.yml'), 'utf8'),
     readJson: file => peer ? peer.readJson(join(dshHome, file)) : readFixtureJson(join(dshHome, file)),
     readLogs: () => peer ? peer.readLogs(sessions) : readSessions(sessions),
-    async config(bootstrap, grant) {
+    async config(bootstrap) {
       await writeFile(join(profile, 'package.json'), JSON.stringify({
         name: profileName, private: true, dependencies,
         dsh: { profile: { bundles: [
@@ -499,11 +498,10 @@ async function prepareProfile(root, label, installRoot, zenRoot, modelOrigin, pe
         { id: 'session-persistence-jsonl', config: { root: sessions, compression: 'none' } },
         ...(!bootstrap ? [
           { id: 'dsh-zen-remote', config: { role: 'peer', port: lanPort, serverName: `Fixture-${label}`, pushEnabled: false } },
-          { id: 'agent-message', config: { crossHostGrants: [grant] } },
         ] : []),
         { insert: [{ id: 'cross-host-check', name: 'cross-host-check' }] },
       ]))
-      env.CROSS_HOST_PLAN = JSON.stringify({ bootstrap, label, workspace, deniedWorkspace, coldWorkspace,
+      env.CROSS_HOST_PLAN = JSON.stringify({ bootstrap, label, workspace, coldWorkspace,
         dropRequestIds: label === 'A' ? [createKey] : [replyKey] })
     },
   }
@@ -784,14 +782,7 @@ async function main() {
     gateway = await gatewayFixture(zenRoot, root)
     browser = await chromium.launch({ executablePath: process.env.DSH_CHROMIUM, timeout })
     const peers = await Promise.all(hosts.map(async (host, index) => {
-      const own = state[host.label]
-      const remote = state[labels[1 - index]]
-      await host.config(false, {
-        nodeId: remote.nodeId, fingerprint: remote.fingerprint,
-        createWorkspaceIds: index === 1 ? [own.workspaceId] : [], createPresets: index === 1 ? [own.preset] : [],
-        ...(testExplicitModel && index === 1 ? { createModels: [{ provider, model: explicitModel.model, reasoningEfforts: ['high'] }] } : {}),
-        sendWorkspaceIds: [own.workspaceId], sendSessionIds: index === 1 ? [own.coldSessionId] : [], allowResume: false,
-      })
+      await host.config(false)
       const web = await bootWeb(host, { modelPort, gatewayPort: gateway.port, webPort: host.peer ? await reservePort() : 0 })
       webs.push(web)
       const url = await web.url()
@@ -836,7 +827,7 @@ async function main() {
     await A.page.getByText(finishReply, { exact: true }).waitFor()
     const beforeBrowserB = await hosts[1].readLogs()
     assert.deepEqual([...beforeBrowserB.keys()].sort(), [...originalB.keys(), state.created.sessionId].sort(),
-      'denied create leaves no additional Session log before the browser can create a draft')
+      'a missing workspace leaves no additional Session log before the browser can create a draft')
     await openBrowser(B.page, B.url)
     await openSession(B.page, state.B.workspaceId, state.created.sessionId)
     state.retryReply.resolve()
@@ -881,11 +872,10 @@ async function main() {
     assert.equal(sendReceipt?.requestId, replyKey)
     assert.equal(sendReceipt?.state, 'accepted')
     assert.equal(sendReceipt?.targetHostFingerprint, state.A.fingerprint)
-    assert.equal(matchingRelays(logsB, deniedCreateText).length, 0)
-    assert.equal(matchingRelays(logsB, deniedSendText).length, 0)
-    assert.equal(matchingRelays(logsB, deniedWakeText).length, 0)
     assert.ok(originalB.has(state.B.coldSessionId), 'resume probe targets an existing persisted Session')
-    assert.deepEqual(logsB.get(state.B.coldSessionId), originalB.get(state.B.coldSessionId), 'resume refusal does not write to the cold Session')
+    const resumed = matchingRelays(logsB, wakeText)
+    assert.equal(resumed.length, 1)
+    assertRelay(resumed[0], state.A, state.B.coldSessionId, wakeText)
     const receivedOnB = await checkCard(B.page, 'received', createText)
     const sentOnB = await checkCard(B.page, 'sent', replyText, replyMessageId)
     const receivedOnA = await checkCard(A.page, 'received', replyText)
@@ -920,7 +910,7 @@ async function main() {
     if (composerTest === '--composers' && testExplicitModel) {
       // C presents a session on B and inserts a target on A, as a Desktop with two mounted peers does.
       const viewer = await prepareProfile(join(root, 'C'), 'C', installRoot, zenRoot, modelOrigin)
-      await viewer.config(false, { nodeId: state.B.nodeId, fingerprint: state.B.fingerprint })
+      await viewer.config(false)
       const web = await bootWeb(viewer, { modelPort, gatewayPort: gateway.port })
       webs.push(web)
       const url = await web.url()

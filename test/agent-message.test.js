@@ -191,6 +191,7 @@ test('跨 Host 先确认 steer 能力，旧端不能把显式 steer 当作 follo
 })
 
 test('Host Config 的 volatile 字段只收窄投递细节，始终保留 messageId', async () => {
+  assert.equal(Object.hasOwn(Config.dict, 'crossHostGrants'), false)
   assert.equal(Config.dict.showTechnicalDetails.meta.volatile, true)
   assert.equal(Config.dict.showTechnicalDetails.meta.default, true)
 
@@ -1705,9 +1706,11 @@ for (const stop of ['Zen 断开', '插件卸载']) {
     const peerFingerprint = peerNodeId.repeat(8)
     let handle
     const harness = setup({
-      config: { crossHostGrants: [{ nodeId: peerNodeId, fingerprint: peerFingerprint }] },
       services: {
-        zenRemote: { agentSessions: { register(fn) { handle = fn; return () => { handle = undefined } } } },
+        zenRemote: { agentSessions: {
+          peers: () => [{ nodeId: peerNodeId, peerFingerprint, online: true }],
+          register(fn) { handle = fn; return () => { handle = undefined } },
+        } },
         sessionQuery: { async listSessions(signal) {
           entered.resolve(signal)
           await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
@@ -1716,6 +1719,7 @@ for (const stop of ['Zen 断开', '插件卸载']) {
       },
     })
     const request = { operation: 'list', payload: {}, peerNodeId, peerFingerprint }
+    assert.equal((await handle({ operation: 'list', payload: { capabilitiesOnly: true } })).code, 'FORBIDDEN')
     Object.defineProperty(request, 'signal', { value: controller.signal })
     const result = handle(request)
     const signal = await entered.promise
@@ -1758,12 +1762,12 @@ test('Core 重排用户消息时重新插入的旧版 relay 仍归属父会话',
   assert.equal(await check(), 'unknown')
 })
 
-test('rc.2 异步读取自有日志后，远端授权、在线身份和归档状态必须仍然有效', async () => {
-  for (const stop of ['撤权', '归档', '卸载', '发送']) {
+test('rc.2 异步读取自有日志后，复核 Zen 连接、在线身份和归档状态', async () => {
+  for (const stop of ['断开', '归档', '卸载', '发送']) {
     const peerNodeId = 'abcdabcd'
     const peerFingerprint = peerNodeId.repeat(8)
     const target = liveAgent('target')
-    const grant = { nodeId: peerNodeId, fingerprint: peerFingerprint, sendSessionIds: [target.id] }
+    const peers = [{ nodeId: peerNodeId, peerFingerprint, online: true }]
     const received = [spliced('next-turn', [{ id: 'inherited' }])]
     const archivedSessionIds = []
     let handle
@@ -1772,7 +1776,7 @@ test('rc.2 异步读取自有日志后，远端授权、在线身份和归档状
       get seq() { return received.length },
       async readEvents(start, end) {
         assert.equal(start, 1)
-        if (stop === '撤权') grant.sendSessionIds = []
+        if (stop === '断开') peers.length = 0
         if (stop === '归档') archivedSessionIds.push(target.id)
         if (stop === '卸载') harness.agentMap.delete(target.id)
         return received.slice(start, end)
@@ -1780,8 +1784,8 @@ test('rc.2 异步读取自有日志后，远端授权、在线身份和归档状
       ownEvents() { assert.fail('rc.2 不应使用同步日志') },
     }
     target.followup = message => received.push({ seq: 1, ...spliced('next-turn', [message]) })
-    const harness = setup({ agents: [target], config: { crossHostGrants: [grant] }, services: {
-      zenRemote: { agentSessions: { register(fn) { handle = fn; return () => {} } } },
+    const harness = setup({ agents: [target], config: { crossHostGrants: [] }, services: {
+      zenRemote: { agentSessions: { peers: () => peers, register(fn) { handle = fn; return () => {} } } },
       workspaceRegistry: { list: () => [], archivedSessionIds },
       sessions: { flush: async () => true },
       sessionPersistence: { async open() { return {
@@ -1791,7 +1795,7 @@ test('rc.2 异步读取自有日志后，远端授权、在线身份和归档状
     const result = await handle({ operation: 'send', peerNodeId, peerFingerprint, payload: {
       requestId: 'remote-test', senderSessionId: 'sender', senderTitle: 'sender', content: 'message', targetSessionId: target.id,
     } })
-    assert.equal(result.code, { 撤权: 'FORBIDDEN', 归档: 'NOT_FOUND', 卸载: 'TARGET_UNAVAILABLE' }[stop])
+    assert.equal(result.code, { 断开: 'FORBIDDEN', 归档: 'NOT_FOUND', 卸载: 'TARGET_UNAVAILABLE' }[stop])
     assert.equal(result.ok, stop === '发送')
     assert.equal(received.length, stop === '发送' ? 2 : 1)
     await harness.dispose()
@@ -1808,12 +1812,12 @@ test('Zen PeerMux 双 Host 取消、卸载与离线重试只产生一条持久�
   target.session.header.id = target.id
   target.followup = message => target.session.append({ seq: 0, ...spliced('next-turn', [message]) })
   const sender = setup({ agents: [agent], services: { zenRemote: a } })
-  const grant = { nodeId: a.nodeId, fingerprint: b.agentSessions.peers()[0].peerFingerprint, sendSessionIds: [target.id] }
+  const fingerprint = b.agentSessions.peers()[0].peerFingerprint
   const started = Promise.withResolvers()
   const release = Promise.withResolvers()
   const reading = Promise.withResolvers()
   let stored = []
-  const receiver = agents => setup({ agents, config: { crossHostGrants: [grant] }, services: {
+  const receiver = agents => setup({ agents, services: {
     zenRemote: b,
     workspaceRegistry: { list: () => [], archivedSessionIds: [] },
     sessions: { async flush(session) {
@@ -1863,7 +1867,7 @@ test('Zen PeerMux 双 Host 取消、卸载与离线重试只产生一条持久�
     assert.equal(stored.length, 1)
     const [message] = stored[0].data.inserted
     assert.equal(message.source.senderSessionId, `zr~${a.nodeId}~${agent.id}`)
-    assert.equal(message.source.senderHostFingerprint, grant.fingerprint)
+    assert.equal(message.source.senderHostFingerprint, fingerprint)
 
     host = receiver([])
     const retry = await send()
@@ -1931,7 +1935,10 @@ test('Cordis 卸载先停止接纳远端请求，等待 flush、回读与关闭�
   new Agents(root, 'agents')
   root.provide('tools', { register: tool => tools.set(tool.name, tool) })
   root.provide('sessionQuery', { observeSession: async () => ({ header: target.session.header, events: [] }) })
-  root.provide('zenRemote', { agentSessions: { register(fn) { handle = fn; return () => { handle = undefined } } } })
+  root.provide('zenRemote', { agentSessions: {
+    peers: () => [{ nodeId: peerNodeId, peerFingerprint, online: true }],
+    register(fn) { handle = fn; return () => { handle = undefined } },
+  } })
   root.provide('workspaceRegistry', { list: () => [], archivedSessionIds: [] })
   root.provide('sessions', { async flush() { flushing.resolve(); await flushed.promise; order.push('flush'); return true } })
   root.provide('sessionPersistence', { async open() {
@@ -1941,9 +1948,7 @@ test('Cordis 卸载先停止接纳远端请求，等待 flush、回读与关闭�
       async close() { order.push('close') },
     }
   } })
-  const plugin = root.plugin({ inject, apply }, {
-    crossHostGrants: [{ nodeId: peerNodeId, fingerprint: peerFingerprint, sendSessionIds: [target.id] }],
-  })
+  const plugin = root.plugin({ inject, apply })
   try {
     await plugin.await()
     await tools.get('send_agent_message').execute({ to: target.id, content: 'wake' }, { agent: liveAgent('local') })

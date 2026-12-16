@@ -2,7 +2,7 @@
 
 English | [中文](./README.md)
 
-> Send messages between independent DeepSeek Harness sessions. Authorized Zen peers can also create remote sessions and exchange text messages.
+> Send messages between independent DeepSeek Harness sessions. Authenticated Zen peers can create sessions in every workspace, exchange text, and resume offline sessions.
 
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
 
@@ -161,7 +161,17 @@ pnpm peers check
 
 `pnpm run test:harness` installs the packaged plugin in a temporary Web profile. It checks cold delivery, delivery to a live fork, and receipts after restart using an unregistered model. Set `DSH_BIN` to a local CLI matching the `dsh-tools` version to skip downloading the CLI.
 
+Set `DSH_ZEN_ROOT` to a built Zen Remote checkout to include signed cross-Host delivery, deduplication and receipt checks in `pnpm run test:harness`. The probe resumes offline sessions both with a fresh profile and with legacy `crossHostGrants` still present.
+
 `pnpm test` covers the Host/Client contracts and source-level boundaries. Both `verify-0.2` scripts use the bundled `dsh` CLI with temporary `dsh-msg-*` profiles. Set `DSH_HOME` to use a separate test directory. `--with-headless` spends one model call. `test:web-smoke` requires `dsh` on PATH and a configured Web Profile. `verify-image-relay.mjs` uses a built Core with image preflight, Playwright Chromium, a temporary profile, synthetic images, and a loopback model endpoint. The history-pressure case also checks the Core offload event and resulting model-side placeholders. See the [architecture validation record](./docs/architecture-v2.md#14-验证记录) for real interaction coverage.
+
+## Cross-Host access
+
+Install this plugin and a version of Zen Remote with session RPC on both Hosts. Only join a Zen network whose members you trust. Every authenticated online peer can discover all workspaces, usable presets, and ordinary unarchived sessions (including titles, IDs and status). Peers can create sessions in any workspace and send text to any of those sessions. This includes future peers and workspaces. Reading history in Zen remains a separate sharing decision. Agents still need user authorization to collaborate.
+
+**Upgrade notice** Updated receivers ignore the entire legacy `crossHostGrants` section, including `allowResume: false`. You can remove it after upgrading. There are no per-peer plugin permissions. Older receivers still enforce their own configuration. Resuming a session can incur model usage.
+
+Use `list_session_hosts` and `list_session_targets` to discover addresses and capabilities without waking sessions. When `capabilities.createWithModel` is available, `create_session` accepts `modelSelection` with `provider`, `model` and optional `reasoningEffort`. The receiving Core validates the selected preset and model settings.
 
 ## Limitations
 
@@ -171,8 +181,8 @@ pnpm peers check
 - One Session pair, regardless of direction, may receive at most 10 deliveries in a rolling 60-second window. The 11th is rejected before the target Inbox is changed. This window belongs to the current Harness process and resets on restart.
 - Core selects the model on resume. Without `sessionController`, local resume uses the default model and mounts the last selected preset, falling back to the session header and then the registry default. A malformed or unavailable recorded preset blocks resume. A failed resume leaves the target Inbox unchanged.
 - A local query without `messageId` filters the current process's 1000 most recent sends. Local `sentAt` and `mode` come from in-process bookkeeping. After restart, a known `messageId` still identifies the persisted receipt.
-- Send text to `zr~<peerNodeId>~<sessionId>` over an authenticated Zen connection. The receiving Host checks the full peer fingerprint and the session or workspace grant. See the [cross-Host configuration example](./README.md#跨-host-创建和投递). Images and `inject` are local only.
-- Omit `mode` to let the receiver choose `steer` for running targets and `followup` otherwise at enqueue time. Explicit `steer` reaches the next available step or wakes a loaded idle target. Load an offline target first. Explicit `followup` queues a separate turn and requires `allowResume` for offline sessions. The first task from `create_session` always uses `followup`.
+- Send text to `zr~<peerNodeId>~<sessionId>` over an authenticated Zen connection. The receiver checks the full fingerprint against the current online peer identity. Images and `inject` are local only.
+- Omit `mode` to let the receiver choose `steer` for running targets and `followup` otherwise at enqueue time. Explicit `steer` reaches the next available step or wakes a loaded idle target. It rejects offline sessions. With the Host online, omitting `mode` or specifying `followup` automatically resumes an offline session. Explicit `followup` queues a separate turn. The first task from `create_session` always uses `followup`.
 - Check `capabilities.steer` in `list_session_targets`. Older peers reject explicit steering and use `followup` for omitted modes. After cancellation or timeout, retry with the same `requestId` and arguments, including whether `mode` was omitted. Changing the mode or body after insertion returns `REQUEST_CONFLICT`.
 - Remote `check_delivery` requires a `messageId`. Updated receivers report the original queue even after restart. `next-step` means `steer` and `next-turn` means `followup`. If the active turn is being canceled, Core can direct waking input to the next turn. A retry confirms the original insertion without enqueueing again.
 - Before creating a session, the receiving Host records a request digest in its profile. Retrying with different content returns `REQUEST_CONFLICT` even before the first message enters the Inbox. Hosts without a profile can verify unfinished requests only within the same plugin instance. Older empty sessions without a digest can still resume on retry.

@@ -12,6 +12,7 @@ const home = await mkdtemp(join(tmpdir(), 'dsh-msg-'))
 const patch = join(home, 'probe.yml')
 const dsh = process.env.DSH_BIN || join(home, 'node_modules', '.bin', 'dsh')
 const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, DSH_HOME: home, DSH_AGENTS_HOME: join(home, '.agents') }
+if (process.env.DSH_ZEN_ROOT) env.DSH_ZEN_ROOT = resolve(process.env.DSH_ZEN_ROOT)
 const options = { cwd: home, env, encoding: 'utf8', timeout: 120_000 }
 
 async function runPhase(phase) {
@@ -54,11 +55,19 @@ try {
   const tarball = join(home, packed.filename)
   execFileSync(dsh, ['plugin', '--profile', 'web', 'add', tarball, '--ignore-scripts'], options)
   const probe = resolve(import.meta.dirname, 'harness-probe.mjs')
-  await writeFile(patch, JSON.stringify([
+  const entries = [
     { id: 'tool-session-control', disabled: false },
     { insert: [{ id: 'message-probe', name: probe }] },
-  ]))
+  ]
+  await writeFile(patch, JSON.stringify(entries))
   for (const phase of ['create', 'deliver', 'restart']) await runPhase(phase)
+  if (env.DSH_ZEN_ROOT) {
+    await runPhase('peer')
+    await writeFile(patch, JSON.stringify([...entries, { id: 'agent-message', config: {
+      showTechnicalDetails: false, crossHostGrants: [{ nodeId: 'abcdabcd', fingerprint: 'abcdabcd'.repeat(8), allowResume: false }],
+    } }]))
+    await runPhase('peer-legacy')
+  }
 } finally {
   await rm(home, { recursive: true, force: true })
 }

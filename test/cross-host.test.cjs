@@ -19,15 +19,7 @@ function makeHost(profileDir) {
   const archivedSessionIds = []
   const counters = { create: 0, resolve: 0, enqueue: 0, flush: 0, open: 0, reserve: 0, titleReads: [] }
   const controls = { failAttach: false, flushMode: 'durable', beforeResolve: undefined, beforeFlush: undefined }
-  const allowed = {
-    fingerprint: peerFingerprint,
-    createWorkspaceIds: ['workspace-a'],
-    createPresets: ['standard'],
-    sendSessionIds: ['session-target'],
-    sendWorkspaceIds: [],
-    allowResume: false,
-  }
-  const peerGrants = { [peerNodeId]: allowed }
+  const peers = [{ nodeId: peerNodeId, peerFingerprint, online: true }]
   function load(id) {
     const stored = sessions.get(id)
     if (!stored) return undefined
@@ -83,7 +75,7 @@ function makeHost(profileDir) {
   addSession('session-target')
   const services = {
     profileContext: profileDir === undefined ? undefined : { dir: profileDir },
-    zenRemote: { agentSessions: { supportsCreateWithModel: true } },
+    zenRemote: { agentSessions: { supportsCreateWithModel: true, peers: () => peers } },
     workspaceRegistry: { archivedSessionIds, list: () => [...workspaces.values()], get: (id) => workspaces.get(id) },
     agentPresets: {
       defaultId: 'standard',
@@ -156,7 +148,6 @@ function makeHost(profileDir) {
   function startHandler() {
     return createCrossHostHandlers({
       ctx: { agents: { get: (id) => live.get(id), turnBoundaryOf: () => ({ openTurnStartSeq: 0 }) }, get: (name) => services[name] },
-      grants: () => peerGrants,
       readLogicalSession: async (id) => {
         const stored = sessions.get(id)
         return stored && { session: stored.header, events: stored.events, inheritedEventCount: stored.inheritedEventCount }
@@ -176,7 +167,7 @@ function makeHost(profileDir) {
   }
   let handle = startHandler()
   return {
-    addSession, addWorkspace, allowed, archivedSessionIds, controls, counters, live, services, sessions, workspaces, peerGrants,
+    addSession, addWorkspace, peers, archivedSessionIds, controls, counters, live, services, sessions, workspaces,
     restart() { live.clear(); handle = startHandler() },
     remote: (operation, payload, identity = {}) => handle({ peerNodeId, peerFingerprint, operation, payload, ...identity }),
     local: (operation, payload) => handle({ operation, payload }),
@@ -228,7 +219,7 @@ test('remote mode is selected after the last read and replayed from the first du
   }
 })
 
-test('steer cannot bypass peer, workspace or resume checks and never falls back on cold targets', async () => {
+test('steer rechecks peer identity and never falls back on cold targets', async () => {
   const host = makeHost()
   const request = routed('steer')
   const probe = { capabilitiesOnly: true }
@@ -238,13 +229,10 @@ test('steer cannot bypass peer, workspace or resume checks and never falls back 
   for (const mode of ['inject', null, 'unknown', 'steer']) {
     assert.equal((await host.remote('send', { ...sendPayload, mode })).code, 'INVALID_REQUEST')
   }
-  host.allowed.sendSessionIds = []
-  host.allowed.sendWorkspaceIds = ['workspace-a']
-  host.controls.afterRead = () => { host.allowed.sendWorkspaceIds = [] }
+  host.controls.afterRead = () => { host.peers[0].online = false }
   assert.equal((await host.remote('send', request)).code, 'FORBIDDEN')
   host.controls.afterRead = undefined
-  host.allowed.sendSessionIds = [sendPayload.targetSessionId]
-  host.allowed.allowResume = true
+  host.peers[0].online = true
   host.restart()
   assert.equal((await host.remote('send', request)).code, 'TARGET_OFFLINE')
   assert.equal(host.counters.resolve, 0)
@@ -333,14 +321,15 @@ test('lost ACK, target restart and claimed delivery recover without duplicating 
   assert.equal((await host.remote('delivery', { ...payload, senderSessionId: 'other-session' })).state, 'unknown')
   assert.equal(host.counters.enqueue, 1)
   assert.equal(host.counters.resolve, 0)
-  assert.equal((await host.remote('send', { ...sendPayload, requestId: 'new-request' })).code, 'RESUME_DISABLED')
+  assert.equal((await host.remote('send', { ...sendPayload, requestId: 'new-request' })).mode, 'followup')
+  assert.equal(host.counters.resolve, 1)
+  assert.equal(host.counters.enqueue, 2)
 })
 
 test('forks require a first own insertion and replay inherited queue positions for receipts', async () => {
   const host = makeHost()
   const parent = await host.remote('send', sendPayload)
   const forkId = 'session-fork'
-  host.allowed.sendSessionIds.push(forkId)
   host.addSession(forkId, { inherited: host.sessions.get(sendPayload.targetSessionId).events })
   const delivery = { senderSessionId: sender.senderSessionId, targetSessionId: forkId, messageId: parent.messageId }
   assert.equal((await host.remote('delivery', delivery)).state, 'unknown')
@@ -351,20 +340,53 @@ test('forks require a first own insertion and replay inherited queue positions f
   assert.equal((await host.remote('delivery', { ...delivery, messageId: own.messageId })).state, 'discarded')
 })
 
-test('wrong peer keys and inaccessible targets are rejected before persistence reads or resume', async () => {
+test('only authenticated Zen peers can access the session RPC, including after a rekey during resume', async () => {
   const host = makeHost()
   assert.equal((await host.remote('send', sendPayload, { peerFingerprint: 'abababab' + 'cd'.repeat(28) })).code, 'FORBIDDEN')
-  assert.equal((await host.remote('send', { ...sendPayload, targetSessionId: 'private' })).code, 'FORBIDDEN')
-  assert.equal((await host.remote('create', { ...createPayload, workspaceId: 'workspace-private' })).code, 'FORBIDDEN')
+  const unknown = { peerNodeId: 'cdcdcdcd', peerFingerprint: 'cd'.repeat(32) }
+  for (const [operation, payload] of [['create', createPayload], ['send', sendPayload], ['delivery', { ...sendPayload, messageId: 'm' }], ['list', {}]]) {
+    assert.equal((await host.remote(operation, payload, unknown)).code, 'FORBIDDEN')
+  }
+  assert.equal((await host.remote('create', { ...createPayload, workspaceId: 'missing' })).code, 'NOT_FOUND')
   assert.equal((await host.local('send', sendPayload)).code, 'FORBIDDEN')
   assert.equal((await host.remote('send', { ...sendPayload, senderSessionId: 'zr~spoof~session-x' })).code, 'INVALID_REQUEST')
   assert.equal(host.counters.open, 0)
   assert.equal(host.counters.resolve, 0)
   host.restart()
-  host.allowed.allowResume = true
-  host.controls.beforeResolve = () => { host.allowed.allowResume = false }
-  assert.equal((await host.remote('send', sendPayload)).code, 'RESUME_DISABLED')
+  host.controls.beforeResolve = () => { host.peers[0].peerFingerprint = peerNodeId + 'cd'.repeat(28) }
+  assert.equal((await host.remote('send', sendPayload)).code, 'FORBIDDEN')
   assert.equal(host.counters.enqueue, 0)
+})
+
+test('new Zen peers can create, address and resume sessions in newly added workspaces without configuration', async () => {
+  const host = makeHost()
+  const identity = { peerNodeId: 'cdcdcdcd', peerFingerprint: 'cd'.repeat(32) }
+  host.peers.push({ nodeId: identity.peerNodeId, peerFingerprint: identity.peerFingerprint, online: true })
+  host.addWorkspace('new', '/new')
+  const created = await host.remote('create', { ...createPayload, workspaceId: 'new', agentPreset: 'restricted' }, identity)
+  assert.equal(created.ok, true)
+  assert.equal(latestInsert(host, created.sessionId).source.senderHostFingerprint, identity.peerFingerprint)
+  host.restart()
+  const payload = { ...sendPayload, targetSessionId: created.sessionId, mode: 'followup' }
+  const result = await host.remote('send', payload)
+  assert.equal(result.state, 'accepted')
+  const receipt = { ...sender, targetSessionId: created.sessionId, messageId: result.messageId }
+  assert.equal((await host.remote('delivery', receipt)).state, 'pending')
+  assert.equal((await host.remote('delivery', receipt, identity)).state, 'unknown')
+  assert.equal(host.counters.resolve, 1)
+  assert.equal(host.counters.enqueue, 2)
+})
+
+test('archived sessions and subagents stay unavailable even by exact ID', async () => {
+  const host = makeHost()
+  host.archivedSessionIds.push('archived')
+  host.addSession('archived', { loaded: false })
+  host.addSession('child', { origin: 'subagent', loaded: false })
+  for (const targetSessionId of ['child', 'archived']) {
+    assert.equal((await host.remote('send', { ...sendPayload, targetSessionId })).code, 'NOT_FOUND')
+    assert.equal((await host.remote('delivery', { ...sender, targetSessionId, messageId: 'm' })).code, 'NOT_FOUND')
+  }
+  assert.equal(host.counters.resolve + host.counters.enqueue, 0)
 })
 
 test('an asynchronous read of an empty session cannot admit the first task over concurrent work', async () => {
@@ -398,18 +420,19 @@ test('create retries recover partial attach and survive restart using the same s
   assert.equal(host.counters.resolve, 1)
   assert.equal(host.counters.enqueue, 1)
   assert.equal((await host.remote('create', { ...createPayload, content: 'Different task' })).code, 'REQUEST_CONFLICT')
-  assert.equal((await host.remote('delivery', { senderSessionId: sender.senderSessionId, targetSessionId: created.sessionId, messageId: created.messageId })).code, 'FORBIDDEN')
+  assert.equal((await host.remote('delivery', { senderSessionId: sender.senderSessionId, targetSessionId: created.sessionId, messageId: created.messageId })).state, 'pending')
   const local = await host.local('create', createPayload)
   assert.equal(local.ok, true)
   assert.notEqual(local.sessionId, created.sessionId)
   assert.equal(latestInsert(host, local.sessionId).source.senderSessionId, sender.senderSessionId)
 })
 
-test('create enforces the default preset grant and refuses to adopt an unrelated existing session', async () => {
+test('create uses the current default preset and refuses to adopt an unrelated existing session', async () => {
+  const other = makeHost()
+  other.services.agentPresets.defaultId = 'restricted'
+  const created = await other.remote('create', createPayload)
+  assert.equal(other.sessions.get(created.sessionId).header.agentPreset, 'restricted')
   const host = makeHost()
-  host.services.agentPresets.defaultId = 'restricted'
-  assert.equal((await host.remote('create', createPayload)).code, 'FORBIDDEN')
-  assert.equal(host.counters.create, 0)
   const roster = host.services.agentPresets
   host.services.agentPresets = undefined
   assert.equal((await host.remote('create', { ...createPayload, agentPreset: 'standard' })).code, 'CREATE_FAILED')
@@ -428,7 +451,7 @@ test('create enforces the default preset grant and refuses to adopt an unrelated
   assert.equal(host.counters.enqueue, 0)
 })
 
-test('list returns granted workspaces, presets and ordinary visible sessions only', async () => {
+test('list returns every workspace, usable preset and ordinary unarchived session without resuming', async () => {
   const host = makeHost()
   const workspace = host.workspaces.get('workspace-a')
   for (const id of ['session-archived', 'session-child', 'session-offline']) workspace.sessionIds.push(id)
@@ -439,19 +462,33 @@ test('list returns granted workspaces, presets and ordinary visible sessions onl
   host.addSession('session-exact', { cwd: '/workspace/private', loaded: false })
   host.workspaces.get('workspace-private').sessionIds.push('session-exact')
   host.archivedSessionIds.push('session-archived')
-  host.allowed.sendWorkspaceIds.push(workspace.id)
-  host.allowed.sendSessionIds.push('session-exact')
   const result = await host.remote('list', {})
-  assert.deepEqual(result.workspaces.map(({ id }) => id), ['workspace-a'])
-  assert.deepEqual(result.presets, ['standard'])
+  assert.deepEqual(result.workspaces.map(({ id }) => id), ['workspace-a', 'workspace-private'])
+  assert.deepEqual(result.presets, ['standard', 'restricted'])
   assert.deepEqual(result.sessions, [
     { id: 'session-target', title: 'Live session-target', workspaceId: 'workspace-a', state: 'idle' },
     { id: 'session-offline', title: 'Stored session-offline', workspaceId: 'workspace-a', state: 'offline' },
-    { id: 'session-exact', title: 'Stored session-exact', state: 'offline' },
+    { id: 'session-private', title: 'Live session-private', state: 'idle' },
+    { id: 'session-exact', title: 'Stored session-exact', workspaceId: 'workspace-private', state: 'offline' },
   ])
-  assert.deepEqual(host.counters.titleReads, ['session-target', 'session-offline', 'session-exact'])
+  assert.deepEqual(host.counters.titleReads, ['session-target', 'session-offline', 'session-private', 'session-exact'])
   assert.deepEqual((await host.local('list', {})).presets, ['standard', 'restricted'])
   assert.equal(host.counters.resolve, 0)
+})
+
+test('target discovery rechecks archive state and peer identity after reading titles', async () => {
+  const host = makeHost()
+  host.services.sessionQuery.readTitleSnapshots = async () => {
+    host.archivedSessionIds.push(sendPayload.targetSessionId)
+    return []
+  }
+  assert.deepEqual((await host.remote('list', {})).sessions, [])
+  host.archivedSessionIds.length = 0
+  host.services.sessionQuery.readTitleSnapshots = async () => {
+    host.peers.length = 0
+    return []
+  }
+  assert.equal((await host.remote('list', {})).code, 'FORBIDDEN')
 })
 
 const explicitModel = { provider: 'magpie', model: 'workbuddy/deepseek-v4.1-flash', reasoningEffort: 'high' }
@@ -459,23 +496,32 @@ const explicitModel = { provider: 'magpie', model: 'workbuddy/deepseek-v4.1-flas
 async function modelHost(t) {
   const profile = await mkdtemp(join(tmpdir(), 'agent-message-model-create-'))
   t.after(() => rm(profile, { recursive: true, force: true }))
-  const host = makeHost(profile)
-  host.allowed.createModels = [{ provider: explicitModel.provider, model: explicitModel.model, reasoningEfforts: ['high', 'medium'] }]
-  return host
+  return makeHost(profile)
 }
 
-test('explicit model creation requires receiver support, an exact peer grant, and a valid model', async t => {
+test('explicit model creation requires receiver support and Core validation only', async t => {
   const payload = { ...createPayload, modelSelection: explicitModel }
   assert.equal((await makeHost().remote('createWithModel', payload)).code, 'UNSUPPORTED')
   const host = await modelHost(t)
   assert.equal((await host.remote('list', {})).capabilities.createWithModel, true)
   assert.equal((await host.remote('create', payload)).code, 'INVALID_REQUEST')
-  assert.equal((await host.remote('createWithModel', { ...payload, modelSelection: { ...explicitModel, reasoningEffort: undefined } })).code, 'FORBIDDEN')
-  assert.equal((await host.remote('createWithModel', { ...payload, modelSelection: { ...explicitModel, reasoningEffort: 'low' } })).code, 'FORBIDDEN')
   host.controls.modelUnavailable = true
   assert.equal((await host.remote('createWithModel', payload)).code, 'MODEL_UNAVAILABLE')
   assert.equal(host.counters.create, 0)
   assert.equal(host.counters.enqueue, 0)
+  host.controls.modelUnavailable = false
+  for (const reasoningEffort of [undefined, 'low']) {
+    const request = { ...payload, requestId: reasoningEffort ?? 'default', modelSelection: { ...explicitModel, reasoningEffort } }
+    assert.equal((await host.remote('createWithModel', request)).ok, true)
+  }
+})
+
+test('a peer disconnected during model validation cannot start a new session', async t => {
+  const host = await modelHost(t)
+  host.services.sessionController.validateInitialModelSelection = async () => { host.peers.length = 0 }
+  const result = await host.remote('createWithModel', { ...createPayload, modelSelection: explicitModel })
+  assert.equal(result.code, 'FORBIDDEN')
+  assert.equal(host.counters.create + host.counters.enqueue, 0)
 })
 
 test('a partial explicit create retains its model claim and a durable ACK never reselects the model', async t => {
@@ -508,7 +554,6 @@ test('removing only the inherited message leaves the own delivery pending across
   const host = makeHost()
   const parent = await host.remote('send', sendPayload)
   const targetSessionId = 'fork'
-  host.allowed.sendSessionIds.push(targetSessionId)
   const fork = host.addSession(targetSessionId, { inherited: host.sessions.get(sendPayload.targetSessionId).events })
   const own = await host.remote('send', { ...sendPayload, targetSessionId })
   fork.splice(0, 1, [], 'canceled')
@@ -522,7 +567,6 @@ test('removing only the inherited message leaves the own delivery pending across
 test('pre-aborted requests perform no work and cancellation during Core resume stops admission', async () => {
   const host = makeHost()
   host.restart()
-  host.allowed.allowResume = true
   for (const [operation, payload] of [['list', {}], ['create', createPayload], ['send', sendPayload], ['delivery', { ...sendPayload, messageId: 'm' }]]) {
     assert.equal((await host.remote(operation, payload, { signal: AbortSignal.abort() })).code, 'CANCELED')
   }
