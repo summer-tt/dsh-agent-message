@@ -22,7 +22,7 @@
 6. 本地投递省略模式时，运行中的目标用 `steer`，空闲或离线的目标用 `followup`。
 7. 一次通信不得归档、卸载、隐藏或以其他方式改变目标 Session 的产品属性；
 8. 回执只证明传输事实，不证明目标任务已完成；
-9. 跨 Host 仅支持经 Zen 认证和授权的文本 `followup`。
+9. 跨 Host 支持经 Zen 认证和授权的文本 `steer` 和 `followup`。`inject` 和图片仅支持本地投递。
 
 这份架构优先服从 Harness 的公开对象和生命周期。无法通过公开 seam 稳定实现的能力，不进入当前核心合同。
 
@@ -219,6 +219,10 @@ Relay 使用 Harness 原生 `UserMessage`：
 2. Agent 根据用户意图指定模式。例如要求排入独立 turn 时指定 `followup`，只补充上下文时指定 `inject`。
 3. Host 校验目标是否支持显式指定的模式。已加载的空闲会话支持 `steer` 和 `followup`，离线会话只支持 `followup`。Client 展示的状态只作参考。
 4. `steer` 在 Harness 可处理的最近步骤边界介入。`inject` 将上下文排入下一步骤，且不会唤醒目标。
+
+跨 Host 使用 Zen 的 `list` 和 `send`。显式 `steer` 先检查 `capabilities.steer`，再将正文放入 `steerContent` 并省略 `content`，确保即使接收端在两次调用之间退回旧版，也会因缺少正文而拒绝请求。新发送端把省略的工具参数编码为 `mode: "auto"`。旧发送端没有模式字段，接收端保留其 `followup` 语义。
+
+接收端在目标会话的串行队列中复核授权和 Agent 实例。显式 `steer` 不会触发离线恢复。请求摘要区分自动选择和两种显式模式，`followup` 兼容原摘要。消息 ID 的计算方式保持不变。重试以首次入箱记录确定实际模式，即使目标已离线也可核对持久回执。Core 在取消中的 turn 不再接收新输入时可能将唤醒消息排入 `next-turn`，此时回执显示 `followup`。
 
 ## 8. Cold Session 与生命周期
 

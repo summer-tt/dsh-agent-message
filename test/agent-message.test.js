@@ -154,6 +154,42 @@ test('远端工具用调用会话身份发送，丢失回执时保留原请求 I
   assert.equal(Object.hasOwn(unverified, 'targetHostFingerprint'), false)
 })
 
+test('跨 Host 先确认 steer 能力，旧端不能把显式 steer 当作 followup 投递', async () => {
+  const agent = liveAgent('sender')
+  const args = { to: 'zr~aabbccdd~target', content: 'side task', requestId: 'mode-test' }
+  let capable = false
+  let dropMode = false
+  const sends = []
+  const { tools } = setup({ agents: [agent], services: { zenRemote: { agentSessions: {
+    async invoke(_peer, operation, payload) {
+      if (operation === 'list') {
+        assert.deepEqual(payload, { capabilitiesOnly: true })
+        return { ok: true, capabilities: capable ? { steer: true } : {} }
+      }
+      sends.push(payload)
+      const receipt = { ok: true, messageId: 'receipt', state: 'accepted' }
+      return capable && !dropMode ? { ...receipt, mode: payload.mode === 'followup' ? 'followup' : 'steer' } : receipt
+    },
+  } } } })
+  const tool = tools.get('send_agent_message')
+  const send = mode => tool.execute(mode === undefined ? args : { ...args, mode }, { agent })
+  await assert.rejects(send('steer'), /不支持.*steer/)
+  await assert.rejects(send('inject'), /inject/)
+  assert.equal(sends.length, 0)
+  assert.equal((await send('followup')).mode, 'followup')
+  assert.equal((await send()).mode, 'followup')
+  assert.equal(sends.at(-1).mode, 'auto')
+  capable = true
+  assert.equal((await send()).mode, 'steer')
+  const sent = await send('steer')
+  assert.equal(sent.mode, 'steer')
+  assert.equal(sends.at(-1).steerContent, args.content)
+  assert.equal(Object.hasOwn(sends.at(-1), 'content'), false)
+  assert.match(tool.output.render(args, sent)[0].text, /steer/)
+  dropMode = true
+  await assert.rejects(send('steer'), /mode-test/)
+})
+
 test('Host Config 的 volatile 字段只收窄投递细节，始终保留 messageId', async () => {
   assert.equal(Config.dict.showTechnicalDetails.meta.volatile, true)
   assert.equal(Config.dict.showTechnicalDetails.meta.default, true)
@@ -1840,6 +1876,28 @@ test('Zen PeerMux 双 Host 取消、卸载与离线重试只产生一条持久�
     stored.push({ seq: 1, ...spliced('next-turn', [], 1) })
     assert.equal((await receipt()).state, 'claimed')
     assert.equal(target.session.events.length, 1)
+
+    const route = (mode, requestId) => sender.tools.get('send_agent_message').execute(
+      { to, content: 'peer mode', requestId, ...(mode ? { mode } : {}) }, { agent })
+    await assert.rejects(route('steer', 'cold-steer'), /TARGET_OFFLINE/)
+    target.session.append(stored[1])
+    target.status = 'running'
+    target.steer = message => target.session.append({ seq: target.session.events.length, ...spliced('next-step', [message]) })
+    target.followup = message => target.session.append({ seq: target.session.events.length, ...spliced('next-turn', [message]) })
+    host.agentMap.set(target.id, target)
+    for (const [mode, expected] of [['steer', 'next-step'], ['followup', 'next-turn'], [undefined, 'next-step']]) {
+      const key = mode ?? 'default'
+      const reply = await route(mode, key)
+      assert.equal(reply.mode, mode ?? 'steer')
+      assert.equal(stored.at(-1).data.target, expected)
+      assert.equal((await receiptFor(reply.messageId)).mode, reply.mode)
+      const size = stored.length
+      assert.equal((await route(mode, key)).messageId, reply.messageId)
+      assert.equal(stored.length, size)
+    }
+    async function receiptFor(messageId) {
+      return (await sender.tools.get('check_delivery').execute({ to, messageId }, { agent })).entries[0]
+    }
   } finally {
     before.abort()
     after.abort()

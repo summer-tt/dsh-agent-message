@@ -186,7 +186,9 @@ pnpm peers check
 ```
 
 - 用 `list_session_hosts` 查可用 peer，再用 `list_session_targets` 查目标允许的工作区、preset 和会话。向指定会话投递优先使用 `sendSessionIds`。`sendWorkspaceIds` 会授权该工作区内的普通未归档会话。两项都留空时拒绝投递。`allowResume` 默认关闭。
-- `create_session` 可在当前 Host 或指定 peer 的工作区创建独立会话并发送首条文本任务。`send_agent_message` 继续接受本地 Session ID，也接受 `zr~<peerNodeId>~<sessionId>` 并以 `followup` 投递文本。回复使用 relay 提供的 `senderSessionId`。
+- `create_session` 在当前 Host 或指定 peer 的工作区创建独立会话，首条任务使用 `followup`。`send_agent_message` 接受本地 Session ID 和远端地址 `zr~<peerNodeId>~<sessionId>`。回复使用 relay 提供的 `senderSessionId`。
+- 跨 Host 只投递文本。省略 `mode` 时，接收端在入箱前检查目标状态，运行中用 `steer`，其余用 `followup`。显式 `followup` 始终排入新一轮，恢复离线目标还需要 `allowResume`。`inject` 和图片只适用于本 Host。
+- 显式 `steer` 在最近可处理的步骤介入，也能唤醒已加载的空闲会话。可通过 `list_session_targets` 查看 `capabilities.steer`。旧版对端缺少此能力时会拒绝显式 `steer`，省略模式和显式 `followup` 仍按旧版规则排入新一轮。目标离线时请先在对端打开会话。权限不足时请核对接收端的指纹和目标授权。
 - 如需指定首轮模型，给 `create_session` 传入 `modelSelection: { provider, model, reasoningEffort? }`。`list_session_targets` 返回 `capabilities.createWithModel`，并在跨 Host 查询时返回接收端授予该 peer 的 `createModels`。`allowDefaultReasoning` 默认为 `false`，如需允许省略 `reasoningEffort`，应在对应的模型规则中显式启用。目标 Core 先校验并记录会话模型，再入箱首条任务。旧版对端继续支持省略模型的创建请求。显式模型请求在对端不支持时会报错。
 - 已有会话和新建会话的 Composer 均可用 `@` 查找本地会话与当前列表中可见的远端会话。选择同 Host 会话时插入原生会话引用。选择 Zen peer 会话时插入可用于投递的地址，选中这条地址本身不会读取对端历史。普通配对或缺少已确认路由的目标会标记为不可投递。
 - 创建和远端投递超时或取消后，使用同一个 `requestId` 和同一组参数重试。取消会停止尚未开始的投递。已创建的会话会保留，已入箱的消息仍会完成持久化校验。`check_delivery` 查询远端回执时需要 `messageId`。已入箱和已认领均不能证明任务已完成。
@@ -200,8 +202,8 @@ pnpm peers check
 - 工具只用于独立 Session 之间通信；真实子代理既不会出现在目标列表中，也不能作为调用方使用这些工具。
 - 同一对 Session（不分发送方向）在滚动 60 秒内最多投递 10 条消息；第 11 条会在写入目标 Inbox 前被拒绝。该窗口只属于当前 Harness 进程，重启后清空。
 - Core 决定恢复会话时使用的模型。未组合 `sessionController` 时，本地恢复使用默认模型，按最后一次 preset 选择或会话头挂载 preset。没有选择记录时使用服务的默认 preset。已记录的 preset 损坏或无法挂载时拒绝恢复。恢复失败时不会写入目标 Inbox。
-- 不指定 `messageId` 时，从本进程最近 1000 条发送记录（FIFO 淘汰）中筛出当前会话发给目标的消息。重启后凭已知 `messageId` 查询持久回执状态。`sentAt` 和 `mode` 来自本进程内记账。
-- 跨 Host 首版支持文本 `followup`，持久回执以目标会话的 Inbox 日志为准。会话恢复后若仍有旧的待认领消息，重试只确认回执，待目标 Agent 后续运行时认领。
+- 本地查询省略 `messageId` 时，从本进程最近 1000 条发送记录中筛选。重启后凭已知 `messageId` 查询持久回执状态。本地 `sentAt` 和 `mode` 来自本进程内记账。
+- 跨 Host 重试须保持原 `requestId`、正文和模式，原来省略 `mode` 时重试也要省略。接收端对已入箱的请求只确认原回执，修改正文或模式会返回 `REQUEST_CONFLICT`。新版接收端按首次入箱队列返回 `mode`，`next-step` 对应 `steer`，`next-turn` 对应 `followup`。原任务正在取消时，Core 可能将唤醒消息排入下一轮。`check_delivery` 需要 `messageId`，查不到可核实的记录时不会推断模式。
 
 ## License
 

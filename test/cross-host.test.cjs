@@ -49,6 +49,13 @@ function makeHost(profileDir) {
         counters.enqueue++
         this.splice(nextTurn.length, 0, [message])
       },
+      steer(message) {
+        counters.enqueue++
+        events.push({ seq: events.length, type: 'agent/inbox/spliced', data: {
+          target: 'next-step', start: 0, removedCount: 0, inserted: [message],
+        } })
+        this.status = 'running'
+      },
     }
     live.set(id, agent)
     return agent
@@ -148,7 +155,7 @@ function makeHost(profileDir) {
   }
   function startHandler() {
     return createCrossHostHandlers({
-      ctx: { agents: { get: (id) => live.get(id) }, get: (name) => services[name] },
+      ctx: { agents: { get: (id) => live.get(id), turnBoundaryOf: () => ({ openTurnStartSeq: 0 }) }, get: (name) => services[name] },
       grants: () => peerGrants,
       readLogicalSession: async (id) => {
         const stored = sessions.get(id)
@@ -186,6 +193,91 @@ function deferred() {
   const promise = new Promise((done) => { resolve = done })
   return { promise, resolve }
 }
+
+function routed(mode, requestId = 'routed') {
+  const { content, ...ids } = sendPayload
+  return { ...ids, requestId, mode, ...(mode === 'steer' ? { steerContent: content } : { content }) }
+}
+
+test('remote mode is selected after the last read and replayed from the first durable insertion', async () => {
+  for (const [mode, status, expected] of [
+    ['auto', 'running', 'steer'], ['auto', 'idle', 'followup'], ['steer', 'idle', 'steer'],
+    ['steer', 'running', 'steer'], ['followup', 'running', 'followup'], [undefined, 'running', 'followup'],
+  ]) {
+    const host = makeHost()
+    const agent = host.live.get(sendPayload.targetSessionId)
+    agent.status = status === 'running' ? 'idle' : 'running'
+    host.controls.afterRead = () => { agent.status = status; host.controls.afterRead = undefined }
+    const args = mode ? routed(mode) : sendPayload // an old sender has no mode
+    const reply = await host.remote('send', args)
+    assert.equal(reply.mode, expected)
+    assert.equal(agent.session.events[0].data.target, expected === 'steer' ? 'next-step' : 'next-turn')
+    agent.status = status === 'running' ? 'idle' : 'running'
+    assert.equal((await host.remote('send', args)).mode, expected)
+    const other = routed(mode === 'auto' ? expected : 'auto', args.requestId)
+    assert.equal((await host.remote('send', other)).code, 'REQUEST_CONFLICT')
+    const query = { ...sender, targetSessionId: args.targetSessionId, messageId: reply.messageId }
+    host.restart()
+    assert.equal((await host.remote('send', args)).mode, expected)
+    const receipt = await host.remote('delivery', query)
+    assert.equal(receipt.mode, expected)
+    assert.equal(receipt.state, 'pending')
+    assert.equal((await host.remote('delivery', { ...query, senderSessionId: 'other' })).mode, undefined)
+    assert.equal(host.counters.enqueue, 1)
+    assert.equal(host.counters.resolve, 0)
+  }
+})
+
+test('steer cannot bypass peer, workspace or resume checks and never falls back on cold targets', async () => {
+  const host = makeHost()
+  const request = routed('steer')
+  const probe = { capabilitiesOnly: true }
+  assert.equal((await host.remote('list', probe)).capabilities.steer, true)
+  assert.equal((await host.remote('list', probe, { peerFingerprint: 'bad' })).code, 'FORBIDDEN')
+  assert.equal((await host.remote('send', request, { peerFingerprint: 'bad' })).code, 'FORBIDDEN')
+  for (const mode of ['inject', null, 'unknown', 'steer']) {
+    assert.equal((await host.remote('send', { ...sendPayload, mode })).code, 'INVALID_REQUEST')
+  }
+  host.allowed.sendSessionIds = []
+  host.allowed.sendWorkspaceIds = ['workspace-a']
+  host.controls.afterRead = () => { host.allowed.sendWorkspaceIds = [] }
+  assert.equal((await host.remote('send', request)).code, 'FORBIDDEN')
+  host.controls.afterRead = undefined
+  host.allowed.sendSessionIds = [sendPayload.targetSessionId]
+  host.allowed.allowResume = true
+  host.restart()
+  assert.equal((await host.remote('send', request)).code, 'TARGET_OFFLINE')
+  assert.equal(host.counters.resolve, 0)
+  assert.equal(host.counters.enqueue, 0)
+  assert.equal((await host.remote('send', routed('auto'))).mode, 'followup')
+})
+
+test('a canceled turn rejects steering before Core can move it to next-turn', async () => {
+  const host = makeHost()
+  const target = host.live.get(sendPayload.targetSessionId)
+  target.status = 'running'
+  target.steerIfTurn = (_, seq) => { assert.equal(seq, 0); return false }
+  assert.equal((await host.remote('send', routed('steer'))).code, 'TURN_UNAVAILABLE')
+  assert.equal(host.counters.enqueue, 0)
+  assert.equal(host.counters.reserve, 0)
+  target.steerIfTurn = message => { target.steer(message); return true }
+  assert.equal((await host.remote('send', routed('steer'))).mode, 'steer')
+  assert.equal(host.counters.enqueue, 1)
+})
+
+test('concurrent steering retries and a failed flush never insert twice', async () => {
+  const host = makeHost()
+  const args = routed('steer')
+  host.controls.flushMode = 'write-failed'
+  assert.equal((await host.remote('send', args)).code, 'PERSISTENCE_FAILED')
+  host.controls.flushMode = 'durable'
+  const results = await Promise.all([host.remote('send', args), host.remote('send', args), host.remote('send', routed('followup'))])
+  assert.equal(results[0].mode, 'steer')
+  assert.equal(results[1].messageId, results[0].messageId)
+  assert.equal(results[2].code, 'REQUEST_CONFLICT')
+  assert.equal(host.counters.enqueue, 1)
+  assert.equal(host.counters.reserve, 1)
+})
 
 test('cross-Host send serializes retries and acknowledges after durable insert', async () => {
   const host = makeHost()
