@@ -31,16 +31,18 @@ Harness 0.3 Web 默认关闭 `session_send_message`。启用后，该工具可�
 | `list_agent_message_images` | 列出当前会话自有的已提交用户图片，提供本轮序号和精确消息 ID，支持查询历史 |
 | `check_delivery` | 按需查询本会话发出的消息回执（pending/claimed/discarded/unknown）；发送成功时先返回 accepted，接纳前失败由工具错误表示；指定消息 ID 时支持重启后恢复查询 |
 | Harness 原生 `@` 会话引用 | 直接复用 Harness 的结构化 Session Reference；选择后当前 Agent 获得稳定 Session ID 和一份有界、只读、标记为不可信的会话快照。引用本身不会发送消息或唤醒目标 |
-| 对话中的收发记录 | 配套的 Harness 版本会在折叠的收件行显示「<会话名> 发来消息」，并将 `send_agent_message` 发件记录独立显示在时间线上。点击彩色会话名可打开对应会话，展开可查看正文、复制回执 ID 或查看失败原因 |
-| 投递卡片设置 | Host 端声明 `Config` 的 `.volatile()` 字段；0.2.2 起插件在「插件页 → dsh-agent-message 详情页」注册配置区（`plugins.bundle.config` 槽，位于详细介绍与包含的组件之间），写入 Harness settings 文档；可切换是否显示投递模式和目标运行状态，`messageId` 始终显示 |
+| 对话中的收发记录 | 配套的 Harness 版本会在时间线上独立显示收件和 `send_agent_message` 发件记录。点击带箭头的会话名可打开会话，展开卡片可查看全文、复制消息 ID 或查看失败原因 |
+| 投递卡片设置 | 在插件页打开 dsh-agent-message 详情，选择是否在“投递详情”中显示投递模式和目标运行状态。关闭后仍可查看、复制已有的 `messageId`。设置通过 `plugins.bundle.config` 写入 Harness settings，Host 使用 `Config` 的 `.volatile()` 字段 |
 
 ### 在会话中查看收发记录
 
-收件行用聊天气泡和蓝色侧条标识。会话名优先使用会话列表里的当前标题，其次使用投递时保存的标题。发件行用纸飞机区分发送中、收件箱已接收和发送失败。发件目标按当前对话所在的 Host 查找，优先显示目录中的最新会话名。目录尚未提供名称时，可显示成功投递时保存的标题。消息开启新一轮回复时，展开收件行可看到相应说明。
+气泡和“来自”标明发送方，纸飞机和“发往”标明收件方。把指针移到主机图标上或用键盘聚焦图标可以查看主机名，点击可固定提示，按 Escape 关闭。支持主机外观的 Zen Remote 会提供图标和配色。图标平时为灰色，悬停、键盘聚焦或展开卡片时显示主题对应的颜色。旧版 Zen 或缺少外观信息时使用通用图标与可用的主机名或 ID。
 
-点击卡片空白处或右侧箭头可展开和收起。跨 Host 的收发卡片通过 Zen 验证会话地址，然后从当前可访问的会话目录读取标题和提供跳转。未共享或暂不可访问的会话显示投递时记录的标题，缺少标题时显示会话地址。发件状态独立显示 Inbox 是否接纳消息。
+点击卡片空白处或右侧箭头可展开和收起。卡片按当前对话所在的 Host 查找会话。跨 Host 时通过 Zen 验证地址，只有当前目录中可访问的会话才提供跳转。标题优先使用目录现名，其次使用投递时记录的标题，缺少标题时显示会话地址。消息开启新一轮回复时，展开收件行可看到相应说明。
 
-跨会话消息和原生子 Agent 消息共用卡片样式。折叠时，标题后显示正文首个有信息的句子和图片张数，仅子 Agent 消息显示类型标签。卡头空间不足时，将鼠标移到截断的摘要上，或用键盘聚焦摘要，即可查看完整短摘要。展开后可以阅读完整正文、预览图片和查看可用的发送详情。旧记录缺正文时仍会显示已有的图片张数。摘要由 Client 直接计算。
+收起时，Client 在本地提取正文首个有信息的句子作为摘要，并显示图片张数。悬停或聚焦截断的摘要可查看完整短摘要。展开后，卡片在同一区域显示完整正文、图片、主机名和可用操作。标题有空间时保留摘要，单句消息省去与正文重复的文字。旧记录缺少正文时仍显示已有的图片张数。
+
+`send_agent_message` 等待回执时，“发送中”文字会扫光。启用减少动态效果或强制颜色时显示静态文字。“收件箱已接收”只确认入箱，阅读和处理进度仍需另行确认。点击复制图标可直接复制消息 ID，也可打开“投递详情”手动选择 ID。代码图标可打开原始工具调用。失败或中断时展开卡片可查看原因。
 
 独立的收发记录依赖 Harness 的 relay 槽和对应工具的独立时间线位置。较旧的 Harness 会沿用原有收件展示或工具折叠组。当前会话树中可访问的子 Agent 名称会打开原生侧栏会话，根 Agent 名称可回到主会话。子 Agent 结束后，只要历史仍可读，就可以从卡片打开。确实无法访问时，卡片只显示名称。原生发件回执显示记录中已有的数据。
 
@@ -117,7 +119,7 @@ dsh plugin --profile web add github:summer-tt/dsh-agent-message
 
 插件通过 `sessionQuery.listSessions()` 和 `readTitleSnapshots()` 查找会话。`SessionId` 是唯一地址。`parentSession` 只记录分叉血缘，只有 `origin: subagent` 才标识子代理。离线日志和图片来源优先使用 `observeSession()`，在观察游标范围内用 `data.readEvents()` 读取，随后释放观察对象。缺少观察接口时使用 `readSession()`。
 
-`send_agent_message` 成功把原生消息提交给目标 Inbox 后立即返回 `accepted` 和该消息的原生 `messageId`；精简工具结果和完整工具卡片都会显示可选择复制的 `messageId`，完整结果同时保留在工具呈现元数据中。`check_delivery` 根据 Inbox 事件按需返回 `pending`（仍在排队）、`claimed`（已被某轮认领）、`discarded`（被取消）或 `unknown`。`claimed` 只是传输证据，不表示已读、回复或任务完成。接纳前失败由 Harness 工具错误表示，不写入目标 Inbox。目标是否正在运行通过独立的 `targetRuntimeStatus` 返回，不把 Agent 的整体运行状态误当成某条消息正在处理。指定 `messageId` 时可从目标现有 Inbox 日志恢复状态，因此进程重启后仍可查询。
+`send_agent_message` 成功把原生消息提交给目标 Inbox 后立即返回 `accepted` 和该消息的原生 `messageId`。精简工具结果和卡片的“投递详情”中都可以选择复制 `messageId`，完整结果同时保留在工具呈现元数据中。`check_delivery` 根据 Inbox 事件按需返回 `pending`（仍在排队）、`claimed`（已被某轮认领）、`discarded`（被取消）或 `unknown`。`claimed` 只是传输证据，不表示已读、回复或任务完成。接纳前失败由 Harness 工具错误表示，不写入目标 Inbox。目标是否正在运行通过独立的 `targetRuntimeStatus` 返回，不把 Agent 的整体运行状态误当成某条消息正在处理。指定 `messageId` 时可从目标现有 Inbox 日志恢复状态，因此进程重启后仍可查询。
 
 本地和跨 Host 查询都按完整 Inbox 历史重放队列位置。只有目标会话**自有**的插入事件可以证明消息归属，来源不符或仅从父会话继承的消息返回 `unknown`。例如，分叉继承消息 A 后又收到 B，移除 A 时 B 仍在排队。在线查询使用 `Session.readEvents(0, seq)`，离线查询使用会话快照。两者都按 `inheritedEventCount` 区分自有事件，兼容旧版 `header.seedLength`。无法确定继承边界时，查询会明确报错。
 

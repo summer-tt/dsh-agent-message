@@ -587,7 +587,9 @@ async function gatewayFixture(zenRoot, root) {
       return (await res.json()).data
     }
     await request('PATCH', '/api/v1/admin/settings', { forceRelay: true })
-    const net = await request('POST', '/api/v1/networks', { name: 'cross-host-fixture', admissionMode: 'key' })
+    // Current gateways issue an invitation only when explicitly requested. Allow A, B and the optional viewer.
+    const net = await request('POST', '/api/v1/networks', { name: 'cross-host-fixture', admissionMode: 'key', inviteMaxUses: 3 })
+    assert.ok(net.joinKey, 'the private gateway issued a test invitation')
     return { port: gw.port, invite: `zr-net+insecure://127.0.0.1:${gw.port}/${net.id}#${net.joinKey}`, close: () => gw.close() }
   } catch (error) {
     await gw.close()
@@ -660,6 +662,38 @@ async function assertPlainEndpoint(card) {
   const title = card.locator('.agent-msg-card-title')
   assert.equal(await title.getByRole('link').count(), 0, 'an unshared Session has no opening link')
   assert.equal(await title.getByRole('status').count(), 0, 'navigation does not report a delivery error')
+}
+
+async function checkHostAppearance(page, card) {
+  const glyph = card.locator('.agent-msg-host-icon').first()
+  const button = card.locator('.agent-msg-host')
+  const toggle = card.locator('.agent-msg-card-toggle')
+  const color = () => glyph.evaluate(el => getComputedStyle(el).color)
+  const expectedColor = theme => glyph.evaluate((el, theme) => {
+    const hex = getComputedStyle(el).getPropertyValue(`--agent-msg-host-${theme}`).trim()
+    return /^#[0-9a-f]{6}$/i.test(hex) ? `rgb(${hex.slice(1).match(/../g).map(pair => parseInt(pair, 16)).join(', ')})` : ''
+  }, theme)
+  await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
+  assert.equal(await color(), await expectedColor('light'))
+  await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'dark' })
+  await waitFor('the open card uses Zen dark theme colors', async () => await color() === await expectedColor('dark'))
+  await toggle.click()
+  await page.mouse.move(0, 0)
+  const neutral = await card.locator('.agent-msg-direction').evaluate(el => getComputedStyle(el).color)
+  await waitFor('the collapsed idle icon is neutral', async () => await color() === neutral)
+  await button.hover()
+  const tip = card.locator('.agent-msg-tooltip')
+  await tip.waitFor()
+  assert.equal(await color(), await expectedColor('dark'))
+  assert.equal(await tip.textContent(), await button.getAttribute('aria-label'))
+  await button.click()
+  await page.mouse.move(0, 0)
+  assert.equal(await tip.isVisible(), true, 'click pins a host hint that hover already opened')
+  await page.keyboard.press('Escape')
+  await tip.waitFor({ state: 'hidden' })
+  assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+  await page.emulateMedia({ reducedMotion: null, colorScheme: null })
+  await toggle.click()
 }
 
 async function shareFixtureSession({ page, url }, sessionId) {
@@ -835,6 +869,19 @@ async function main() {
       const pending = await findCard(B.page, 'sent', replyText, 'pending')
       await assertPlainEndpoint(pending)
       assert.match(await pending.locator('.agent-msg-card-status').textContent(), /Sending|发送中/)
+      const sending = pending.locator('.agent-msg-sending')
+      await B.page.emulateMedia({ reducedMotion: 'no-preference' })
+      assert.equal(await sending.evaluate(el => getComputedStyle(el).animationName), 'agent-msg-sweep')
+      await B.page.emulateMedia({ reducedMotion: 'reduce' })
+      assert.equal(await sending.evaluate(el => getComputedStyle(el).animationName), 'none')
+      assert.notEqual(await sending.evaluate(el => getComputedStyle(el).color), 'rgba(0, 0, 0, 0)')
+      await B.page.emulateMedia({ reducedMotion: 'no-preference', forcedColors: 'active' })
+      assert.equal(await sending.evaluate(el => getComputedStyle(el).animationName), 'none')
+      await B.page.emulateMedia({ reducedMotion: null, forcedColors: null })
+      await pending.locator('.agent-msg-card-toggle').click()
+      assert.equal(await pending.locator('.agent-msg-actions button:disabled').count(), 1)
+      assert.equal(await pending.locator('.agent-msg-card-receipt code').count(), 0)
+      await pending.locator('.agent-msg-card-toggle').click()
     } finally {
       await writeFile(join(hosts[1].dshHome, 'release-reply'), '')
     }
@@ -880,6 +927,8 @@ async function main() {
     const sentOnB = await checkCard(B.page, 'sent', replyText, replyMessageId)
     const receivedOnA = await checkCard(A.page, 'received', replyText)
     await Promise.all([receivedOnB, sentOnB, receivedOnA].map(assertPlainEndpoint))
+    await checkHostAppearance(B.page, sentOnB)
+    console.log('PASS Zen glyph, theme colors, hover and pinned tooltip, motion and forced colors')
     console.log(`PASS Core ${hosts[1].version}: two Hosts over private Zen (A=${state.A.hostname}, B=${state.B.hostname}), A creates B, B replies to the authenticated relay address`)
     console.log('PASS committed create/send ACK loss, stable retry identity, one durable insertion per operation, and claimed receipt')
     console.log('PASS unshared send/receive cards stay plain while preserving titles, Inbox acceptance and the matching receipt')
@@ -889,7 +938,7 @@ async function main() {
     for (const card of [receivedOnB, sentOnB]) {
       const link = card.getByRole('link').filter({ hasText: senderTitle })
       await link.waitFor()
-      assert.match(await card.locator('.agent-msg-card-type').textContent(), /Fixture-A/)
+      assert.match(await card.locator('.agent-msg-host').getAttribute('aria-label'), /Fixture-A/)
       await link.click()
       await B.page.locator(`[data-conversation-session="${remoteA}"]`).waitFor()
       await openSession(B.page, state.B.workspaceId, state.created.sessionId)

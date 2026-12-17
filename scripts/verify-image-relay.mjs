@@ -43,7 +43,7 @@ const targetPrompt = 'Image relay fixture: initialize recipient'
 const textPrompt = 'Image relay fixture: send text baseline'
 const imagePrompt = 'Image relay fixture: send the second image, then the first'
 const textRelay = 'Synthetic relay text baseline'
-const imageRelay = 'Synthetic relay with ordered images'
+const imageRelay = 'Synthetic relay with ordered images.\n① Second image first.\n② First image last.'
 const targetReady = 'RECIPIENT_READY'
 const targetAck = 'RECIPIENT_ACCEPTED'
 const senderAck = 'SENDER_FINISHED'
@@ -336,6 +336,33 @@ async function revealCard(page, card) {
   await card.waitFor()
 }
 
+async function checkCardSizes(card, expanded, mixed) {
+  const metrics = await card.evaluate((row, expanded) => {
+    const previous = row.style.width
+    const header = row.querySelector('.agent-msg-card-header')
+    const visible = selector => {
+      const element = row.querySelector(selector)
+      return !!element && getComputedStyle(element).visibility === 'visible' && element.getBoundingClientRect().width > 0
+    }
+    try {
+      return [280, 340, 390, 500, 510, 656, 900].map(width => {
+        row.style.width = `${width}px`
+        return { width, overflow: header.scrollWidth - header.clientWidth, rowOverflow: row.scrollWidth - row.clientWidth,
+          preview: visible('.agent-msg-card-preview-text'), images: visible('.agent-msg-card-preview-images'),
+          clock: visible('time'), link: visible('.agent-msg-card-link span'),
+          status: row.dataset.direction === 'received' || visible('.agent-msg-card-status'),
+          footer: expanded && visible('.agent-msg-origin span') }
+      })
+    } finally { row.style.width = previous }
+  }, expanded)
+  for (const metric of metrics) {
+    const context = `card layout ${JSON.stringify(metric)}`
+    assert.ok(metric.overflow <= 1 && metric.rowOverflow <= 1 && metric.clock && metric.link && metric.status, context)
+    if (expanded) assert.ok(metric.footer, context)
+    else assert.ok(metric.preview && (!mixed || metric.images), context)
+  }
+}
+
 async function checkCard(page, card, text, files, reads, scope, { cold = false, receiptId } = {}) {
   await revealCard(page, card)
   const toggle = card.locator('.agent-msg-card-toggle')
@@ -343,14 +370,27 @@ async function checkCard(page, card, text, files, reads, scope, { cold = false, 
   const seen = scopedReads().length
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
   assert.equal(await card.locator('img').count(), 0, 'collapsed card has no gallery images')
+  await checkCardSizes(card, false, files.length > 0)
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
   if (cold) assert.equal(seen, 0, 'the recipient made no relay attachment requests before expansion')
   assert.equal(scopedReads().length, seen, 'the card made no attachment requests while collapsed')
   await toggle.click()
-  await card.getByText(text, { exact: true }).waitFor()
+  const body = card.locator('.agent-msg-card-text')
+  await body.waitFor()
+  assert.equal(await body.textContent(), text)
+  assert.equal(await body.innerText(), text, 'message line breaks survive the compact layout')
+  await checkCardSizes(card, true, files.length > 0)
+  if (files.length === 0) assert.equal(await card.locator('.agent-msg-card-preview').count(), 0, 'a one-line body is not repeated')
+  else assert.equal(await body.locator('.agent-msg-point').count(), 2)
   if (receiptId !== undefined) {
     assert.equal(await card.getAttribute('data-state'), 'accepted', 'sender shows the Inbox acceptance state')
+    const details = card.getByRole('button', { name: 'Delivery details' })
+    assert.equal(await card.locator('.agent-msg-card-receipt').isVisible(), false)
+    await details.press('Enter')
+    await card.locator('.agent-msg-card-receipt code').waitFor()
     assert.equal(await card.locator('.agent-msg-card-receipt code').textContent(), receiptId, 'sender displays the exact Inbox ID')
+    await details.press('Space')
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
   }
   if (files.length > 0) {
     const images = card.locator('[data-variant="tile"] img')

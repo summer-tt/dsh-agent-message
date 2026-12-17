@@ -135,11 +135,11 @@ test('图片预览复用 Core 原生画廊与会话作用域 loader，不读 byt
   assert.match(loader, /imageUrl\(sessionId, attachment\)/)
   assert.match(loader, /peekImageUrl\(sessionId, attachment\)/)
   assert.doesNotMatch(source, /ctx\.uiConversation\b/)
-  const relayCard = source.slice(source.indexOf('function RelayCard'), source.indexOf('function MessageReceipt'))
+  const relayCard = source.slice(source.indexOf('function RelayCard'), source.indexOf('function DeliveryActions'))
   assert.doesNotMatch(relayCard, /conversationLoader\(/, 'the row render must not resolve the loader; the expanded body does')
   assert.doesNotMatch(source, /readAttachment|session\/attachment|createObjectURL|localStorage/)
   // The sent card forwards the Chat-owned Gateway loader from its toolview owner instead of rebuilding it.
-  const sent = source.slice(source.indexOf('function SentCard'), source.indexOf('function TechnicalDetails'))
+  const sent = source.slice(source.indexOf('function SentCard'), source.indexOf('for (const slot of relaySlots)'))
   assert.match(sent, /loadImage\b/)
   assert.doesNotMatch(sent, /uiConversation|conversationLoader/)
   // Only durable refs reach the gallery; relay selection args and inline bytes never do.

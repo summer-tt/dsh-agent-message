@@ -170,6 +170,7 @@ async function harness(slug, options = {}) {
     callback({ slots: ctx.slots, configForms })
   }
   if (options.zenSessionTargets) ctx.zenSessionTargets = options.zenSessionTargets
+  if (options.zenHostAppearance) ctx.zenHostAppearance = options.zenHostAppearance
   if (options.sidebar) {
     ctx.sidebarRightTabs = { get: kind => kind === 'subagentchat' ? {} : undefined }
     ctx.sidebarRight = { mounted: { getSnapshot: () => options.sidebar.owner }, openResource: options.sidebar.open }
@@ -255,7 +256,7 @@ test('跨会话 relay 折叠时显示当前标题和首句，同时保留展开�
       assert.equal(matched, data.source)
       const card = h.components[index]({ sessionId: 'session-recipient', message: data, matched, waking })
       const collapsed = renderTree(card)
-      assert.match(textOf(collapsed), /当前会话名 发来消息· 正文。/)
+      assert.match(textOf(collapsed), /来自当前会话名· 正文。/)
       assert.doesNotMatch(textOf(collapsed), /旧标题|后续详情|触发|子 Agent|dsh-agent-message/)
       const [link] = findNodes(collapsed, node => node.props.role === 'link')
       link.props.onClick()
@@ -287,7 +288,8 @@ test('跨 Host 消息卡显示发送会话及 Host，避免打开同名本地会
     }
     const matched = h.registered[index].select({ message })
     const card = renderTree(h.components[index]({ sessionId: 'session-target', message, matched, waking: true }))
-    assert.match(textOf(card), /远端会话.*发来消息Host aabbccdd/)
+    assert.match(textOf(card), /来自远端会话/)
+    assert.equal(findNodes(card, n => n.props.className === 'agent-msg-host')[0].props['aria-label'], '来源主机 aabbccdd')
     assert.doesNotMatch(textOf(card), /本地同 ID 会话|dsh-agent-message|无法打开此会话/)
     assert.equal(findNodes(card, node => node.props.role === 'link').length, 0)
   } finally {
@@ -336,7 +338,8 @@ test('跨 Host 卡片只使用 Zen 已验证且当前列出的地址，投递状
 
     options.ids.push(peerId)
     for (const tree of [renderReceived(), renderSent('preparing'), renderSent('result', { targetHostFingerprint: fingerprint })]) {
-      assert.match(textOf(tree), /Zen 目录现名.*Host 工作主机 B/)
+      assert.match(textOf(tree), /Zen 目录现名/)
+      assert.match(findNodes(tree, n => n.props.className === 'agent-msg-host')[0].props['aria-label'], /主机 工作主机 B$/)
       assert.equal(links(tree).length, 1)
       links(tree)[0].props.onClick()
     }
@@ -354,6 +357,71 @@ test('跨 Host 卡片只使用 Zen 已验证且当前列出的地址，投递状
     address = nativeId
     links(renderReceived())[0].props.onClick()
     assert.equal(h.opened.at(-1), nativeId, 'Zen may verify that the sender is native to the presentation Host')
+  } finally {
+    await h.restore()
+  }
+})
+
+test('主机图标使用经 Zen 验证的展示地址，别名和主题颜色与跳转权限分离', async () => {
+  const remote = 'zr~1234abcd~target'
+  const lookups = []
+  let route = remote
+  const style = { label: '工作机', path: 'M2 3h8v8H2Z', light: '#123456', dark: '#abcdef' }
+  const h = await harness('host-appearance', {
+    currentChat: true, sessions: { [remote]: { title: '检查' }, target: { title: '本地检查' } },
+    zenSessionTargets: { openAddress: () => route, hostLabel: () => '目录名' },
+    zenHostAppearance: { subscribe: () => () => {}, getSnapshot: id => { lookups.push(id); return style } },
+  })
+  try {
+    h.client.apply(h.ctx)
+    const component = h.components[h.registered.findIndex(entry => entry.key === 'send_agent_message')]
+    const render = (to = 'zr~aabbccdd~target', sessionId = 'src') => renderTree(component({ sessionId,
+      phase: 'result', block: { meta: { to, messageId: 'id-1', mode: 'steer', targetRuntimeStatus: 'running' } },
+      useDisclosure: () => ({ expanded: true }) }))
+    const card = render()
+    assert.equal(lookups.at(-1), '1234abcd')
+    assert.equal(findNodes(card, n => n.props.d === style.path).length, 2)
+    assert.equal(findNodes(card, n => n.props['aria-label'] === '目标主机 工作机').length, 1)
+    assert.match(textOf(card), /发往检查.*工作机.*投递详情.*投递模式.*steer.*running.*id-1/)
+    assert.equal(findNodes(card, n => n.props.className === 'agent-msg-card-receipt')[0].props.hidden, true)
+    route = 'target'
+    render()
+    assert.equal(lookups.at(-1), 'local')
+    render('target', 'zr~1234abcd~src')
+    assert.equal(lookups.at(-1), '1234abcd')
+    route = undefined
+    lookups.length = 0
+    const offline = render()
+    assert.deepEqual(lookups, [])
+    assert.doesNotMatch(textOf(offline), /工作机|目录名|本地检查/)
+    assert.match(textOf(offline), /收件箱已接收.*aabbccdd/)
+    assert.equal(findNodes(offline, n => n.props.role === 'link').length, 0)
+  } finally {
+    await h.restore()
+  }
+})
+
+test('发送中只显示扫光状态，长短消息和旧记录展开后都保留完整正文', async () => {
+  const h = await harness('delivery-card', { currentChat: true, locale: 'en', sessions: { to: { title: 'Review' } } })
+  try {
+    h.client.apply(h.ctx)
+    const component = h.components[h.registered.findIndex(entry => entry.key === 'send_agent_message')]
+    const render = (content, phase, over = {}) => renderTree(component({ sessionId: 'src', phase,
+      block: { args: { complete: () => true, text: key => key === 'to' ? 'to' : content },
+        meta: { messageId: 'receipt-1' }, ...over }, useDisclosure: () => ({ expanded: true }) }))
+    for (const text of ['Done.', 'First.\n① Keep this list.\n② ' + '正文'.repeat(1024)]) {
+      const pending = render(text, 'running')
+      assert.equal(textOf(findNodes(pending, n => n.props.className === 'agent-msg-card-text')), text)
+      assert.equal(textOf(findNodes(pending, n => n.props.className === 'agent-msg-card-status')), 'Sending')
+      assert.doesNotMatch(textOf(pending), /Accepted by inbox|receipt-1/)
+      assert.equal(findNodes(pending, n => n.props['aria-label'] === 'Waiting for the inbox receipt')[0].props.disabled, true)
+      const result = render(text, 'result')
+      assert.equal(textOf(findNodes(result, n => n.props.className === 'agent-msg-card-text')), text)
+      assert.match(textOf(result), /Accepted by inbox/)
+      const failed = render(text, 'result', { isError: true, error: { code: 'interrupted' } })
+      assert.match(textOf(failed), /Sending was interrupted/)
+      assert.doesNotMatch(textOf(failed), /Accepted by inbox|receipt-1/)
+    }
   } finally {
     await h.restore()
   }
@@ -458,8 +526,9 @@ test('typed 收件按消息所属 Zen Host 跳转，拒绝其他 Host、同名�
   }
 })
 
-test('方案 C 发送工具区分发送中、收件箱接纳和失败，详情保留正文、原因和回执', async () => {
-  const h = await harness('tool-slot', { currentChat: true })
+test('收发卡片分开展示发送中、收件箱接纳和失败，详情保留正文、原因和回执', async () => {
+  const updates = []
+  const h = await harness('tool-slot', { currentChat: true, onState: next => updates.push(next) })
   try {
     h.client.apply(h.ctx)
     const index = h.registered.findIndex(entry => entry.name === 'tool.call.toolview' && entry.key === 'send_agent_message')
@@ -479,13 +548,17 @@ test('方案 C 发送工具区分发送中、收件箱接纳和失败，详情�
     assert.equal(textOf(body.children), '原始正文')
     assert.equal(body.props.tabIndex, 0)
     assert.equal(body.props['aria-label'], '发件正文')
-    const [copy] = findNodes(accepted, node => node.type === 'button' && textOf(node.children) === '复制 ID')
+    const [copy] = findNodes(accepted, node => node.type === 'button' && node.props['aria-label'] === '复制消息 ID')
     const clipboard = Object.getOwnPropertyDescriptor(globalThis.navigator, 'clipboard')
     const copied = []
     Object.defineProperty(globalThis.navigator, 'clipboard', { configurable: true, value: { writeText: async value => copied.push(value) } })
     try {
       await copy.props.onClick()
       assert.deepEqual(copied, ['message-123'])
+      assert.equal(updates.at(-1), 'copied')
+      Object.defineProperty(globalThis.navigator, 'clipboard', { configurable: true, value: undefined })
+      await copy.props.onClick()
+      assert.deepEqual(updates.slice(-2), [true, 'failed'], 'manual selection opens automatically when the clipboard is unavailable')
     } finally {
       if (clipboard) Object.defineProperty(globalThis.navigator, 'clipboard', clipboard)
       else delete globalThis.navigator.clipboard
@@ -562,7 +635,7 @@ test('session_send_message 在两处 relay 卡片都按独立会话跳转，不�
     }
     for (const slot of ['conversation.chat.turn-trigger.relay', 'conversation.chat.context.relay']) {
       const tree = renderRelay(h, slot, { sessionId: 'local', message, waking: false })
-      assert.match(textOf(tree), /独立会话 发来消息/)
+      assert.match(textOf(tree), /来自独立会话/)
       assert.match(textOf(tree), /请复核。/)
       assert.doesNotMatch(textOf(tree), /子 Agent|Session peer-id/)
       const [link] = findNodes(tree, node => node.props.role === 'link')
@@ -590,7 +663,7 @@ test('原生 relay 共用卡片并按持久发送方 ID 跳转，展开保留真
       { type: 'text', text: 'Agent lead sent a message: 这是业务正文。继续处理。' }]
     const props = { sessionId: 'root-id', message: { source, content, time: 1000 }, waking: true }
     const tree = renderRelay(h, 'conversation.chat.turn-trigger.relay', props)
-    assert.match(textOf(tree), /reviewer\/checker 发来消息子 Agent· Agent lead sent a message: 这是业务正文。/)
+    assert.match(textOf(tree), /来自reviewer\/checker子 Agent· Agent lead sent a message: 这是业务正文。/)
     assert.match(textOf(tree), /继续处理。.*这条消息开启了本轮对话/)
     assert.doesNotMatch(textOf(tree), /reviewer\/checker sent a message:/)
     await findNodes(tree, node => node.props.role === 'link')[0].props.onClick()
@@ -604,18 +677,18 @@ test('原生 relay 共用卡片并按持久发送方 ID 跳转，展开保留真
     assert.equal(stateUpdates.at(-1), 'child-id')
     projections['child-id'] = { state: 'ready', values: {} }
     const deleted = renderRelay(h, 'conversation.chat.turn-trigger.relay', props)
-    assert.match(textOf(deleted), /reviewer\/checker 发来消息/)
+    assert.match(textOf(deleted), /来自reviewer\/checker/)
     assert.doesNotMatch(textOf(deleted), /无法打开此会话/)
     assert.equal(findNodes(deleted, node => node.props.role === 'link').length, 0)
     const lead = renderRelay(h, 'conversation.chat.turn-trigger.relay', { ...props, sessionId: 'child-id',
       message: { ...props.message, source: { ...source, senderSessionId: 'root-id' },
         content: [{ type: 'text', text: 'Agent lead sent a message: ' }, { type: 'text', text: '继续处理。' }] } })
-    assert.doesNotMatch(textOf(lead), /会话标题/)
+    assert.doesNotMatch(textOf(lead), /会话标题|子 Agent/)
     await findNodes(lead, node => node.props.role === 'link')[0].props.onClick()
     assert.deepEqual(h.opened, ['root-id'])
     const old = renderRelay(h, 'conversation.chat.context.relay', { ...props, waking: false, message: { source, time: 1000 } }, { expanded: false })
     assert.equal(findNodes(old, node => node.props.className === 'agent-msg-card-preview').length, 0)
-    assert.match(textOf(old), /child-id 发来消息子 Agent/)
+    assert.match(textOf(old), /来自child-id子 Agent/)
   } finally {
     await h.restore()
   }
@@ -658,8 +731,10 @@ test('原生发件用实际调用参数与子 Agent 目录，保留原工具详�
     assert.deepEqual(lookups, [reviewer, checker])
     projections[checker] = { state: 'ready', values: { subagent: { mode: 'continuable' } } }
     const accepted = render()
-    assert.match(textOf(accepted), /reviewer\/checker.*子 Agent· 第一句。.*收件箱已接收.*第一句。第二句。.*message delivered to agent reviewer\/checker/)
-    assert.doesNotMatch(textOf(accepted), /复制 ID|本机同名会话/)
+    assert.match(textOf(accepted), /reviewer\/checker.*子 Agent· 第一句。.*已发送.*第一句。第二句。.*message delivered to agent reviewer\/checker/)
+    assert.doesNotMatch(textOf(accepted), /收件箱已接收/)
+    assert.doesNotMatch(textOf(accepted), /本机同名会话/)
+    assert.equal(findNodes(accepted, n => n.props['aria-label'] === '复制消息 ID').length, 0)
     assert.equal(findNodes(accepted, node => node.type === 'time')[0].props.dateTime, new Date(1000).toISOString())
     await findNodes(accepted, node => node.props.role === 'link')[0].props.onClick()
     const nativeAddress = `dsh-resource://subagentchat/session/${encodeURIComponent(checker)}?${new URLSearchParams({ parent: reviewer, mode: 'continuable' })}`
@@ -678,8 +753,9 @@ test('原生发件用实际调用参数与子 Agent 目录，保留原工具详�
       content: [{ type: 'text', text: '{"messageId":"message-demo-team-1","status":"accepted"}' }] })
     assert.match(textOf(oldTeamReceipt), /reviewer\/checker.*历史正文。.*message-demo-team-1/)
     const failed = render({ isError: true, content: [{ type: 'text', text: '目标已归档。' }] })
-    assert.match(textOf(failed), /发送消息失败子 Agent· 第一句。.*目标已归档。/)
-    assert.doesNotMatch(textOf(failed), /收件箱已接收|复制 ID/)
+    assert.match(textOf(failed), /子 Agent· 第一句。.*发送消息失败.*目标已归档。/)
+    assert.doesNotMatch(textOf(failed), /收件箱已接收|已发送/)
+    assert.equal(findNodes(failed, n => n.props['aria-label'] === '复制消息 ID').length, 0)
     assert.match(textOf(render({}, 'preparing', false)), /发送中/)
     assert.doesNotMatch(textOf(render({}, 'preparing', false)), /第一句。|收件箱已接收/)
     const unrelated = render({ args: args({ agent: 'unrelated' }), isError: true })
