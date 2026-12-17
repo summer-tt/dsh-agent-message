@@ -44,7 +44,7 @@ const replyText = 'Cross-host fixture: B replied to A using the relay header.'
 const wakeText = 'Cross-host fixture: resume an offline session in a different workspace.'
 const coldReceiptId = 'fixture-cold-receipt-probe'
 const senderTitle = 'FixtureAlphaSource'
-const localTitle = 'FixtureLocalReference'
+const localTitle = 'Cold fixture Session'
 const mentionPrompt = 'Cross-host fixture: only a peer address should reach the model.'
 const mentionDone = 'CROSS_HOST_MENTION_OBSERVED'
 const finishA = 'CROSS_HOST_A_DONE'
@@ -271,11 +271,10 @@ export function apply(ctx) {
         setup.workspaceId = (await registry.create(plan.workspace)).id
         if (plan.label === 'B') {
           const controller = scope.get('sessionController')
-          const local = await controller.create({ workspaceId: setup.workspaceId })
-          await controller.rename({ sessionId: local.sessionId, title: ${JSON.stringify(localTitle)} })
+          // Core excludes blank Sessions from @. The resume probe delivers a message to this one.
           const coldWorkspace = await registry.create(plan.coldWorkspace)
           setup.coldSessionId = (await controller.create({ workspaceId: coldWorkspace.id })).sessionId
-          await controller.rename({ sessionId: setup.coldSessionId, title: 'Cold fixture Session' })
+          await controller.rename({ sessionId: setup.coldSessionId, title: ${JSON.stringify(localTitle)} })
         }
         await writeFile(setupPath, JSON.stringify(setup))
       })
@@ -725,18 +724,16 @@ async function checkCoreComposer(page, state) {
   await editor.locator('[data-composer-chip]').filter({ hasText: localTitle }).waitFor()
   await editor.fill(`@${senderTitle}`)
   await remote.click()
-  if (testExplicitModel) {
-    await editor.locator('[data-composer-chip]').filter({ hasText: senderTitle }).waitFor()
-    assert.ok(!(await editor.textContent()).includes('[DSH session target:'))
-  } else {
-    await checkPlainSessionTarget(editor, `zr~${state.A.nodeId}~${state.A.sessionId}`)
-  }
+  await editor.locator('[data-composer-chip]').filter({ hasText: senderTitle }).waitFor()
+  assert.ok(!(await editor.textContent()).includes('[DSH session target:'))
   await editor.press('End')
   await editor.press('Space')
   await page.keyboard.insertText(mentionPrompt)
   await waitFor('mention fixture text in Composer', async () => (await editor.textContent()).includes(mentionPrompt))
+  state.mentionObserved = false
   await editor.press('Enter')
-  await page.getByText(mentionDone, { exact: true }).waitFor()
+  await waitFor('B sends the peer address to the provider', () => state.mentionObserved)
+  await page.getByText(mentionDone, { exact: true }).last().waitFor()
   assert.equal(state.mentionObserved, true)
   console.log('PASS native Composer lists peer and local Sessions at @, sends only the plain peer address to the model')
 }
