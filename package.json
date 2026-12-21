@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-message",
-  "version": "1.6.6+4.0",
+  "version": "1.6.6+4.1",
   "x-fork": {
     "upstream": "GengDaPeng/dsh-agent-message",
     "upstreamVersion": "1.6.6",
@@ -50,8 +50,8 @@
     "@deepseek-ai/schemastery": ">=3.20.0 <4.0.0"
   },
   "devDependencies": {
-    "@deepseek-ai/dsh-llm": "0.3.0-rc.2",
-    "@deepseek-ai/dsh-tools": "0.3.0-rc.2",
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.4",
     "@deepseek-ai/schemastery": "3.20.1"
   },
   "engines": {
