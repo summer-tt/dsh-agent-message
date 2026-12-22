@@ -190,6 +190,58 @@ test('跨 Host 先确认 steer 能力，旧端不能把显式 steer 当作 follo
   await assert.rejects(send('steer'), /mode-test/)
 })
 
+test('self-node zr 地址归一化为本地 Session，并覆盖列表、创建和回执查询', async () => {
+  const sender = liveAgent('sender')
+  const target = liveAgent('target')
+  const localNodeId = 'aabbccdd'
+  let invokes = 0
+  const { tools } = setup({ agents: [sender, target], services: {
+    zenRemote: { agentSessions: {
+      identity: () => ({ nodeId: localNodeId }),
+      async invoke() { invokes++; throw new Error('self-node must not invoke peer RPC') },
+    } },
+    workspaceRegistry: { list: () => [], archivedSessionIds: [] },
+  } })
+  const selfAddress = `zr~${localNodeId}~${target.id}`
+
+  const sent = await tools.get('send_agent_message').execute({ to: selfAddress, content: '本机地址' }, { agent: sender })
+  assert.equal(sent.to, target.id)
+  assert.equal(target.inbox.nextTurn.length, 1)
+
+  const steered = await tools.get('send_agent_message').execute({
+    to: selfAddress, content: '本机 steer', mode: 'steer',
+  }, { agent: sender })
+  assert.equal(steered.to, target.id)
+  assert.equal(target.inbox.nextStep.length, 1)
+
+  const delivery = await tools.get('check_delivery').execute({ to: selfAddress, messageId: sent.messageId }, { agent: sender })
+  assert.equal(delivery.to, target.id)
+  assert.equal(delivery.entries[0].state, 'unknown')
+
+  const listed = await tools.get('list_session_targets').execute({ peerNodeId: localNodeId }, { agent: sender })
+  assert.deepEqual(listed.sessions, [])
+
+  await assert.rejects(tools.get('create_session').execute({
+    peerNodeId: localNodeId, workspaceId: 'missing', content: '本机创建',
+  }, { agent: sender }), /TARGET_UNAVAILABLE/)
+  assert.equal(invokes, 0)
+})
+
+test('调用前 peer-offline 保留错误码并说明请求未发送', async () => {
+  const sender = liveAgent('sender')
+  const peerNodeId = 'aabbccdd'
+  const { tools } = setup({ agents: [sender], services: { zenRemote: { agentSessions: {
+    async invoke() { throw Object.assign(new Error('offline'), { code: 'peer-offline' }) },
+  } } } })
+
+  await assert.rejects(
+    tools.get('send_agent_message').execute({
+      to: `zr~${peerNodeId}~target`, content: '远端消息', requestId: 'offline-test',
+    }, { agent: sender }),
+    error => error.code === 'peer-offline' && /未发送请求/.test(error.message) && /offline-test/.test(error.message),
+  )
+})
+
 test('Host Config 的 volatile 字段只收窄投递细节，始终保留 messageId', async () => {
   assert.equal(Object.hasOwn(Config.dict, 'crossHostGrants'), false)
   assert.equal(Config.dict.showTechnicalDetails.meta.volatile, true)
