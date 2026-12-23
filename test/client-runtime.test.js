@@ -1282,3 +1282,387 @@ test('发件卡片的图片选择参数不渲染画廊，失败态保留 imageRe
     await h.restore()
   }
 })
+
+function queueSlotDescriptor(h, name) {
+  const index = h.registered.findIndex(entry => entry.name === name)
+  assert.notEqual(index, -1, `${name} must be registered`)
+  return { descriptor: h.registered[index], component: h.components[index] }
+}
+
+function queueRelayMessage({ id = 'queue-message-1', body = '队列正文第一句。后续详情。', source = {}, header, content } = {}) {
+  const senderSessionId = source.senderSessionId ?? 'session-sender'
+  const protocol = header ?? JSON.stringify({ senderSessionId })
+  return {
+    id,
+    time: 1000,
+    source: {
+      kind: 'dsh-agent-message',
+      form: 'relay',
+      protocolVersion: 1,
+      senderSessionId,
+      targetSessionId: 'session-recipient',
+      senderTitle: '投递时的发送方标题',
+      ...source,
+    },
+    content: content ?? [{ type: 'text', text: `<dsh-agent-message>${protocol}</dsh-agent-message>\n\n${body}` }],
+  }
+}
+
+function renderQueueSlot(h, name, owner, runtime = {}) {
+  const { descriptor, component } = queueSlotDescriptor(h, name)
+  const matched = descriptor.select(owner)
+  assert.ok(matched, `${name} selector must match the relay owner`)
+  return renderTree(component({ ...owner, ...runtime, matched, renderFactorySlot: factorySeat(h.factoryRenders) }))
+}
+
+function humanText(tree) {
+  const parts = []
+  const visit = (node) => {
+    if (Array.isArray(node)) {
+      node.forEach(visit)
+      return
+    }
+    if (node === null || node === undefined || typeof node === 'boolean') return
+    if (typeof node !== 'object') {
+      parts.push(String(node))
+      return
+    }
+    if (typeof node.props?.['aria-label'] === 'string') parts.push(node.props['aria-label'])
+    if (typeof node.props?.title === 'string') parts.push(node.props.title)
+    visit(node.children)
+  }
+  visit(tree)
+  return parts.join('\n')
+}
+
+test('队列链槽只接管 dsh-agent-message relay，不拦截普通消息或原生 relay', async () => {
+  const h = await harness('queue-relay-slots', { currentChat: true })
+  try {
+    h.client.apply(h.ctx)
+    const preview = queueSlotDescriptor(h, 'conversation.input.queue.preview')
+    const summary = queueSlotDescriptor(h, 'conversation.input.queue.summary')
+    const editor = queueSlotDescriptor(h, 'conversation.input.queue.editor')
+    for (const { descriptor } of [preview, summary, editor]) {
+      assert.equal(typeof descriptor.select, 'function')
+    }
+
+    const relay = queueRelayMessage()
+    const ordinary = { ...relay, source: { kind: 'user' } }
+    const editorOwner = { message: relay, value: relay.content[0].text, onEdit() {}, renderEditor: () => null }
+    assert.notEqual(preview.descriptor.select({ message: relay, single: true }), null)
+    assert.notEqual(summary.descriptor.select({ messages: [relay] }), null)
+    assert.notEqual(editor.descriptor.select(editorOwner), null)
+
+    for (const source of [
+      { kind: 'user' },
+      { kind: 'agent-message', form: 'relay', senderSessionId: 'session-sender' },
+      { kind: 'dsh-agent-message', form: 'relay' },
+    ]) {
+      const message = { ...relay, source }
+      assert.equal(preview.descriptor.select({ message, single: true }), null, `preview must decline ${source.kind}`)
+      assert.equal(summary.descriptor.select({ messages: [message] }), null, `summary must decline ${source.kind}`)
+      assert.equal(editor.descriptor.select({ ...editorOwner, message }), null, `editor must decline ${source.kind}`)
+    }
+    assert.equal(summary.descriptor.select({ messages: [] }), null)
+    assert.notEqual(summary.descriptor.select({ messages: [ordinary, relay] }), null,
+      'summary must still match a mixed queue containing a relay')
+  } finally {
+    await h.restore()
+  }
+})
+
+test('队列预览验证地址后显示 Host 图标和当前真实标题，并剥离协议头', async () => {
+  const hostId = 'aabbccdd'
+  const nativeId = 'zen-conversation-11111111-2222-4333-8444-555555555555'
+  const peerId = `zr~${hostId}~${nativeId}`
+  const fingerprint = hostId + '00'.repeat(28)
+  const style = { label: '工作机甲', path: 'M2 3h8v8H2Z', light: '#123456', dark: '#abcdef' }
+  const lookups = []
+  const h = await harness('queue-preview-verified', {
+    currentChat: true,
+    ids: [peerId, nativeId, 'session-cwd-only'],
+    sessions: {
+      [peerId]: { title: '当前真实标题', displayTitle: '当前真实标题' },
+      [nativeId]: { title: '本机同 ID 会话', displayTitle: '本机同 ID 会话' },
+      'session-cwd-only': { title: '', displayTitle: '/workspace/only-cwd' },
+    },
+    zenSessionTargets: {
+      openAddress: (host, id, key) => host === hostId && id === nativeId && key === fingerprint ? peerId : undefined,
+      hostLabel: () => '目录主机名',
+    },
+    zenHostAppearance: {
+      subscribe: () => () => {},
+      getSnapshot: (id) => {
+        lookups.push(id)
+        return id === hostId ? style : undefined
+      },
+    },
+  })
+  try {
+    h.client.apply(h.ctx)
+    const message = queueRelayMessage({
+      body: '第一句正文。第二句详情。',
+      source: {
+        senderSessionId: peerId,
+        senderHostId: hostId,
+        senderHostFingerprint: fingerprint,
+        senderTitle: '旧标题快照',
+      },
+    })
+    const tree = renderQueueSlot(h, 'conversation.input.queue.preview', { message, single: true },
+      { sessionId: 'session-recipient' })
+    const text = textOf(tree)
+    assert.match(text, /当前真实标题/)
+    assert.match(text, /第一句正文。/)
+    assert.doesNotMatch(text, /旧标题快照|本机同 ID 会话|dsh-agent-message|senderSessionId/)
+    assert.ok(findNodes(tree, (node) => node.props?.d === style.path).length > 0, 'verified Host uses its appearance glyph')
+    assert.match(humanText(tree), /工作机甲/)
+    assert.ok(lookups.includes(hostId))
+    assert.ok(findNodes(tree, (node) => typeof node.props?.title === 'string' &&
+      node.props.title.includes('工作机甲') && node.props.title.includes('当前真实标题')).length > 0,
+    'QueueSource hover title must include both the Host name and the complete title')
+    const hostLabel = findNodes(tree, (node) => node.props?.role === 'img' &&
+      typeof node.props?.['aria-label'] === 'string' && node.props['aria-label'].includes('工作机甲'))
+    assert.ok(hostLabel.length > 0, 'preview Host glyph exposes the Host name through a role=img aria-label')
+    assert.doesNotMatch(hostLabel[0].props['aria-label'], /当前真实标题/, 'Host glyph aria-label describes only the Host')
+
+    const cwdOnly = queueRelayMessage({
+      body: '仅目录路径的正文。',
+      source: { senderSessionId: 'session-cwd-only', senderTitle: '投递时快照标题' },
+    })
+    const cwdText = textOf(renderQueueSlot(h, 'conversation.input.queue.preview', { message: cwdOnly, single: true }))
+    assert.match(cwdText, /投递时快照标题/)
+    assert.doesNotMatch(cwdText, /\/workspace\/only-cwd|dsh-agent-message/)
+  } finally {
+    await h.restore()
+  }
+})
+
+test('队列预览在地址未验证时不读取 Host 外观或本机同名标题，快照标题与短 ID 兜底', async () => {
+  const hostId = 'aabbccdd'
+  const nativeId = 'zen-conversation-11111111-2222-4333-8444-555555555555'
+  const peerId = `zr~${hostId}~${nativeId}`
+  const fingerprint = hostId + '00'.repeat(28)
+  const style = { label: '工作机甲', path: 'M2 3h8v8H2Z', light: '#123456', dark: '#abcdef' }
+  const lookups = []
+  const h = await harness('queue-preview-unverified', {
+    currentChat: true,
+    ids: [peerId],
+    sessions: {
+      [peerId]: { title: '目录里的标题', displayTitle: '目录里的标题' },
+      [nativeId]: { title: '本机同 ID 会话', displayTitle: '本机同 ID 会话' },
+    },
+    zenSessionTargets: {
+      openAddress: () => undefined,
+      hostLabel: () => '目录主机名',
+    },
+    zenHostAppearance: {
+      subscribe: () => () => {},
+      getSnapshot: (id) => {
+        lookups.push(id)
+        return style
+      },
+    },
+  })
+  try {
+    h.client.apply(h.ctx)
+    const message = queueRelayMessage({
+      body: '未验证地址正文。',
+      source: {
+        senderSessionId: peerId,
+        senderHostId: hostId,
+        senderHostFingerprint: fingerprint,
+        senderTitle: '投递时快照标题',
+      },
+    })
+    const tree = renderQueueSlot(h, 'conversation.input.queue.preview', { message, single: false },
+      { sessionId: 'session-recipient' })
+    const text = textOf(tree)
+    assert.match(text, /投递时快照标题/)
+    assert.match(text, /未验证地址正文。/)
+    assert.doesNotMatch(text, /目录里的标题|本机同 ID 会话|工作机甲|目录主机名|dsh-agent-message|senderSessionId/)
+    assert.equal(findNodes(tree, (node) => node.props?.d === style.path).length, 0)
+    assert.deepEqual(lookups, [], 'unverified peers must not reach the appearance service')
+
+    const local = queueRelayMessage({
+      body: '本地短 ID 正文',
+      source: { senderSessionId: 'session-abcdef1234567890', senderTitle: '' },
+    })
+    const localText = textOf(renderQueueSlot(h, 'conversation.input.queue.preview', { message: local, single: true }))
+    assert.ok(localText.includes('会话 #abcdef12'), 'missing title falls back to the localized short ID')
+    assert.doesNotMatch(localText, /session-abcdef1234567890|dsh-agent-message/)
+    assert.match(localText, /本地短 ID 正文/)
+
+    const remote = queueRelayMessage({
+      body: '远端短 ID 正文',
+      source: { senderSessionId: peerId, senderHostId: hostId, senderTitle: '' },
+    })
+    const remoteText = textOf(renderQueueSlot(h, 'conversation.input.queue.preview', { message: remote, single: true }))
+    assert.ok(remoteText.includes('会话 #11111111'), 'missing remote title falls back to the localized short ID')
+    assert.doesNotMatch(remoteText, new RegExp(peerId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+
+    const localDigest = 'a1b2c3d4'.repeat(8)
+    const remoteDigest = '9f8e7d6c'.repeat(8)
+    for (const [senderSessionId, short] of [
+      [`session-dsh-agent-message-${localDigest}`, 'a1b2c3d4'],
+      [`zr~${hostId}~session-dsh-agent-message-${remoteDigest}`, '9f8e7d6c'],
+    ]) {
+      const digestMessage = queueRelayMessage({ body: '摘要会话短 ID 正文', source: { senderSessionId, senderTitle: '' } })
+      const digestText = textOf(renderQueueSlot(h, 'conversation.input.queue.preview', { message: digestMessage, single: true }))
+      assert.ok(digestText.includes(`会话 #${short}`), `generated session ID uses the first 8 digest characters: ${short}`)
+      assert.doesNotMatch(digestText, /dsh-agen/)
+      assert.doesNotMatch(digestText, new RegExp(senderSessionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    }
+  } finally {
+    await h.restore()
+  }
+})
+
+test('队列来源缺标题时按界面语言显示短 ID', async () => {
+  const h = await harness('queue-short-id-en', { currentChat: true, locale: 'en' })
+  try {
+    h.client.apply(h.ctx)
+    const message = queueRelayMessage({
+      body: 'English short ID body',
+      source: { senderSessionId: 'session-abcdef1234567890', senderTitle: '' },
+    })
+    const text = textOf(renderQueueSlot(h, 'conversation.input.queue.preview', { message, single: true }))
+    assert.ok(text.includes('Session #abcdef12'), 'English UI uses the localized short ID')
+    assert.doesNotMatch(text, /session-abcdef1234567890|dsh-agent-message/)
+    assert.match(text, /English short ID body/)
+  } finally {
+    await h.restore()
+  }
+})
+
+test('折叠队列摘要展示首个 relay 图标和标题，按完整地址统计来源并保持非交互', async () => {
+  const hostA = 'aabbccdd'
+  const hostB = '12345678'
+  const fingerprintA = hostA + '00'.repeat(28)
+  const fingerprintB = hostB + '11'.repeat(28)
+  const nativeId = 'zen-conversation-11111111-2222-4333-8444-555555555555'
+  const peerA = `zr~${hostA}~${nativeId}`
+  const peerB = `zr~${hostB}~${nativeId}`
+  const styleA = { label: '工作机甲', path: 'M2 3h8v8H2Z', light: '#123456', dark: '#abcdef' }
+  const styleB = { label: '工作机乙', path: 'M4 4h8v8H4Z', light: '#654321', dark: '#fedcba' }
+  const h = await harness('queue-summary-hosts', {
+    currentChat: true,
+    ids: [peerA, peerB],
+    sessions: {
+      [peerA]: { title: '同名会话', displayTitle: '同名会话' },
+      [peerB]: { title: '同名会话', displayTitle: '同名会话' },
+      [nativeId]: { title: '本机同 ID 会话', displayTitle: '本机同 ID 会话' },
+    },
+    zenSessionTargets: {
+      openAddress: (host, id, key) => {
+        if (host === hostA && id === nativeId && (key === undefined || key === fingerprintA)) return peerA
+        if (host === hostB && id === nativeId && (key === undefined || key === fingerprintB)) return peerB
+        return undefined
+      },
+      hostLabel: () => '目录主机名',
+    },
+    zenHostAppearance: {
+      subscribe: () => () => {},
+      getSnapshot: (id) => id === hostA ? styleA : id === hostB ? styleB : undefined,
+    },
+  })
+  try {
+    h.client.apply(h.ctx)
+    const ordinary = { id: 'queue-user-1', time: 900, source: { kind: 'user' }, content: [{ type: 'text', text: '普通用户排队消息' }] }
+    const messageA = queueRelayMessage({
+      id: 'queue-a1',
+      body: '来自甲的正文',
+      source: { senderSessionId: peerA, senderHostId: hostA, senderHostFingerprint: fingerprintA, senderTitle: '旧标题' },
+    })
+    const duplicateA = queueRelayMessage({
+      id: 'queue-a2',
+      body: '同一发送方的第二条正文',
+      source: { senderSessionId: peerA, senderHostId: hostA, senderHostFingerprint: fingerprintA, senderTitle: '旧标题' },
+    })
+    const messageB = queueRelayMessage({
+      id: 'queue-b1',
+      body: '来自乙的正文',
+      source: { senderSessionId: peerB, senderHostId: hostB, senderHostFingerprint: fingerprintB, senderTitle: '旧标题' },
+    })
+    const tree = renderQueueSlot(h, 'conversation.input.queue.summary', {
+      messages: [ordinary, messageA, duplicateA, messageB],
+    })
+    const visible = textOf(tree)
+    const accessible = humanText(tree)
+    assert.match(accessible, /工作机甲/)
+    assert.match(accessible, /同名会话/)
+    assert.doesNotMatch(accessible, /旧标题|本机同 ID 会话|dsh-agent-message|senderSessionId/)
+    assert.ok(findNodes(tree, (node) => node.props?.d === styleA.path).length > 0, 'summary uses the first relay sender glyph')
+    assert.ok(findNodes(tree, (node) => typeof node.props?.title === 'string' &&
+      node.props.title.includes('工作机甲') && node.props.title.includes('同名会话')).length > 0,
+    'summary QueueSource hover title must include both the Host name and the complete title')
+    assert.match(visible, /2/, 'distinct full sender addresses count both Hosts but neither ordinary messages nor the duplicate sender')
+    assert.doesNotMatch(visible, /11111111|普通用户排队消息/)
+
+    const singleMixed = renderQueueSlot(h, 'conversation.input.queue.summary', {
+      messages: [ordinary, messageA],
+    })
+    const singleVisible = textOf(singleMixed)
+    assert.match(humanText(singleMixed), /同名会话/)
+    assert.ok(findNodes(singleMixed, (node) => node.props?.d === styleA.path).length > 0)
+    assert.match(singleVisible, /1/, 'a mixed queue counts only its relay source, not the ordinary message')
+    assert.doesNotMatch(singleVisible, /11111111|普通用户排队消息/)
+
+    assert.equal(findNodes(tree, (node) => node.type === 'button' || node.type === 'a').length, 0,
+      'collapsed summary must not contain interactive elements')
+    assert.equal(findNodes(tree, (node) => node.props?.role === 'link' || node.props?.role === 'button').length, 0)
+    assert.equal(findNodes(tree, (node) => node.props?.onClick !== undefined).length, 0)
+    assert.equal(findNodes(tree, (node) => node.props?.tabIndex !== undefined).length, 0)
+  } finally {
+    await h.restore()
+  }
+})
+
+test('旧内联编辑隐藏协议头，保留原始前缀并同时回传裸正文', async () => {
+  const h = await harness('queue-relay-editor', { currentChat: true })
+  try {
+    h.client.apply(h.ctx)
+    const prefix = '<dsh-agent-message>{"senderSessionId":"session-sender"}</dsh-agent-message>\r\n\r\n'
+    const body = '原始正文第一行\n第二行'
+    const value = prefix + body
+    const source = {
+      kind: 'dsh-agent-message',
+      form: 'relay',
+      protocolVersion: 1,
+      senderSessionId: 'session-sender',
+      targetSessionId: 'session-recipient',
+      senderTitle: '发送方',
+    }
+    const message = { id: 'queue-message-1', time: 1000, source, content: [{ type: 'text', text: value }] }
+    const edits = []
+    const editors = []
+    const renderEditor = (editorBody, onEdit) => {
+      editors.push({ body: editorBody, onEdit })
+      return { type: 'div', props: { 'data-test-editor': '', children: [editorBody] } }
+    }
+    const onEdit = (raw, bareBody) => { edits.push({ raw, body: bareBody }) }
+
+    const tree = renderQueueSlot(h, 'conversation.input.queue.editor', {
+      message, value, onEdit, renderEditor,
+    })
+    assert.ok(editors.length >= 1)
+    assert.equal(editors[0].body, body)
+    assert.equal(editors[0].body.includes('dsh-agent-message'), false)
+    assert.match(textOf(tree), /原始正文第一行/)
+    assert.doesNotMatch(textOf(tree), /dsh-agent-message|senderSessionId/)
+
+    editors[0].onEdit('修改后的正文')
+    assert.deepEqual(edits.at(-1), { raw: prefix + '修改后的正文', body: '修改后的正文' })
+    editors[0].onEdit('')
+    assert.deepEqual(edits.at(-1), { raw: prefix, body: '' }, 'empty body stays empty while its protocol prefix is preserved')
+
+    renderQueueSlot(h, 'conversation.input.queue.editor', {
+      message, value: prefix + '修改后的正文', onEdit, renderEditor,
+    })
+    assert.equal(editors.at(-1).body, '修改后的正文')
+    editors.at(-1).onEdit('再次修改')
+    assert.deepEqual(edits.at(-1), { raw: prefix + '再次修改', body: '再次修改' })
+  } finally {
+    await h.restore()
+  }
+})

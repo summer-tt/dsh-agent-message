@@ -32,6 +32,7 @@ Harness 0.3 Web 默认关闭 `session_send_message`。启用后，该工具可�
 | `check_delivery` | 按需查询本会话发出的消息回执（pending/claimed/discarded/unknown）；发送成功时先返回 accepted，接纳前失败由工具错误表示；指定消息 ID 时支持重启后恢复查询 |
 | Harness 原生 `@` 会话引用 | 直接复用 Harness 的结构化 Session Reference；选择后当前 Agent 获得稳定 Session ID 和一份有界、只读、标记为不可信的会话快照。引用本身不会发送消息或唤醒目标 |
 | 对话中的收发记录 | 配套的 Harness 版本会在时间线上独立显示收件和 `send_agent_message` 发件记录。点击带箭头的会话名可打开会话，展开卡片可查看全文、复制消息 ID 或查看失败原因 |
+| 排队消息来源 | 在支持队列扩展的 Harness 上，输入框上方显示来源 Host 图标、会话名和正文。悬停查看主机名，点击查看来源详情和全文。折叠时显示首个来源和来源会话总数。编辑时仅修改正文。旧版 Harness 保留原生队列。 |
 | 投递卡片设置 | 在插件页打开 dsh-agent-message 详情，选择是否在“投递详情”中显示投递模式和目标运行状态。关闭后仍可查看、复制已有的 `messageId`。设置通过 `plugins.bundle.config` 写入 Harness settings，Host 使用 `Config` 的 `.volatile()` 字段 |
 
 ### 在会话中查看收发记录
