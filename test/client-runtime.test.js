@@ -262,6 +262,12 @@ test('跨会话 relay 折叠时显示当前标题和首句，同时保留展开�
       link.props.onClick()
       assert.equal(h.opened.at(-1), 'session-sender')
       const expanded = renderTree({ ...card, props: { ...card.props, disclosure: { expanded: true } } })
+      for (const tree of [collapsed, expanded]) {
+        const [section] = findNodes(tree, node => node.props.className === 'agent-msg-card')
+        assert.equal(section.props['data-turn-start'], waking ? 'true' : undefined)
+        const badges = findNodes(tree, node => node.props.className === 'agent-msg-turn-badge')
+        assert.deepEqual(badges.map(node => textOf(node.children)), waking ? ['新一轮'] : [])
+      }
       const [body] = findNodes(expanded, node => node.props.className === 'agent-msg-card-text')
       assert.equal(textOf(body.children), '正文。后续详情。')
       assert.equal(body.props.tabIndex, 0)
@@ -383,6 +389,7 @@ test('主机图标使用经 Zen 验证的展示地址，别名和主题颜色与
     assert.equal(findNodes(card, n => n.props.d === style.path).length, 2)
     assert.equal(findNodes(card, n => n.props['aria-label'] === '目标主机 工作机').length, 1)
     assert.match(textOf(card), /发往检查.*工作机.*投递详情.*投递模式.*steer.*running.*id-1/)
+    assert.equal(findNodes(card, n => n.props['data-turn-start'] || n.props.className === 'agent-msg-turn-badge').length, 0)
     assert.equal(findNodes(card, n => n.props.className === 'agent-msg-card-receipt')[0].props.hidden, true)
     route = 'target'
     render()
