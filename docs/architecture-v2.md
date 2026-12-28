@@ -16,8 +16,8 @@
 
 1. Harness 拥有 Session、Agent runtime、Inbox、持久日志、运行状态和可见性；
 2. Plugin Host 只拥有目标校验、消息构造、投递选择和必要的传输诊断；
-3. Harness 原生 Session Reference 拥有 `@` 会话选择和有界只读快照；Plugin Client 只拥有 relay 显示投影、发送方跳转和插件设置；
-4. `@` 会读取一份由 Harness 标记为不可信的有界快照，但不会自动发送消息或唤醒目标；
+3. Harness 负责会话选择和可选的只读快照。Plugin Client 负责 relay 显示、发送方跳转和插件设置。
+4. 引用可以只提供身份，也可以附带快照。两者都不会自动发送消息或唤醒目标。
 5. 消息使用 Harness 原生 `UserMessage` 和原生 `MessageId`，不建立第二套消息系统；
 6. 本地投递省略模式时，运行中的目标用 `steer`，空闲或离线的目标用 `followup`。
 7. 一次通信不得归档、卸载、隐藏或以其他方式改变目标 Session 的产品属性；
@@ -42,7 +42,7 @@
 
 - 不拥有或复制 Session、Agent、Inbox；
 - 不因看到 `@B` 就自动向 B 发消息；
-- 不由插件读取或复制 B 的全部上下文；Harness 原生引用只提供有界只读快照；
+- 插件不读取 B 的对话历史来补全引用。
 - 不把普通 fork 误判为子代理；
 - 不根据 Agent 的 `idle/running` 猜测某项业务是否完成；
 - 不要求 B 返回“收到”等传输确认；
@@ -50,7 +50,7 @@
 - 不建立请求/回复状态机或自动关联；
 - 不实现广播、共享任务表或独立 mailbox。
 
-读取不属于本通信插件的 Owner 范围。`@` 的快照读取和不可信内容边界由 Harness 原生 Session Reference 拥有；插件既不复制这项能力，也不把引用转换成隐式发送。
+Harness 原生 Session Reference 决定是否读取快照并标注不可信内容。插件不额外提供会话历史读取工具，也不把引用转换成隐式发送。
 
 ## 3. 稳定对象与 Owner
 
@@ -62,7 +62,7 @@
 | Session ID | `session-...` 形式的唯一地址 | 稳定，是唯一寻址真相源 |
 | Session title | 面向用户的显示名称 | 可变，只用于展示 |
 | Agent runtime | 当前进程中执行某个 Session 的 Agent | 临时，可处于 running/idle/offline |
-| Session Reference | Harness 原生结构化会话引用 | 以完整 `SessionId` 标识，并携带有界只读快照 |
+| Session Reference | Harness 原生结构化会话引用 | 以完整 `SessionId` 标识，可附带有界只读快照 |
 | Relay message | 带插件来源的 Harness 原生 `UserMessage` | 由原生 `MessageId` 唯一标识 |
 | Delivery receipt | 对 Inbox 接纳状态的可选诊断 | 只代表传输，不代表业务结果 |
 
@@ -76,7 +76,7 @@
 | Session 是否归档、是否出现在侧边栏 | Harness / 用户 | 不修改 |
 | Agent runtime 和运行状态 | Harness | 观察，通过公开 Agent API 投递 |
 | Inbox 和消息认领 | Harness Agent | 提交消息，读取可证明的传输事实 |
-| Session Reference | Harness | 绑定 Session ID，读取有界快照并做原生显示 |
+| Session Reference | Harness | 绑定 Session ID，按引用模式处理快照及显示 |
 | 是否发送、选择何种模式 | 用户意图或已授权编排职责 | Agent 解释意图，Host 校验模式 |
 | Relay source 和消息正文 | Plugin Host | 从真实调用上下文构造 |
 | 业务回答内容 | 接收方 Agent | 按收到的正文执行；插件不代答 |
@@ -94,7 +94,7 @@ flowchart LR
 
 ### 4.1 Client
 
-Harness Client 的原生 Reference 服务负责 `@` 选择、稳定 ID 和有界快照。Plugin Client 只负责：
+Harness 负责会话选择、稳定 ID 和可选的快照。Plugin Client 负责以下交互。
 
 - 将 relay 投影为可见 Agent 消息卡片；
 - 从 typed relay source 解析完整发送方 `SessionId`；
@@ -148,13 +148,14 @@ Harness 是以下事实的唯一 Owner：
 
 ## 5. Harness 原生 `@` Session Reference 语义
 
-`@B` 是 Harness 原生的结构化 Session Reference。选择后，Harness 以稳定 `SessionId` 标识 B，并向当前 Agent 注入一份有界、只读、明确标记为不可信的会话快照。因此它不是纯定位符，但也不会向 B 发送消息、唤醒 B 或修改 B。
+同 Host 引用提供稳定的 `SessionId`，可直接用于投递。上游 Core 的原生引用附带有界、只读且标记为不可信的快照。支持双模式的 Core fork 用 `@B` 仅引用身份，用 `@@B` 附带快照。Zen peer 地址只用于投递。引用本身不授权发送，也不唤醒或修改目标会话。
 
 插件不注册自己的 `@` source，不解析标题寻址，也不实现第二套读取或引用 UI。
 
 | 示例 | 语义 | 是否发送消息 |
 |---|---|---|
-| `@B 帮我分析他最新的对话结果` | 使用 Harness 提供的只读引用快照分析 | 否 |
+| `总结 @@B 最近的讨论` | 使用 Harness 已提供的快照分析 | 否 |
+| `总结 @B 最近的讨论` | 如有快照则使用。缺少必要历史时提示用户附带上下文重新引用，禁止擅自向 B 索取历史 | 否 |
 | `@B 告诉他最后提交 PR draft 就停止` | 定向发送新任务 | 是，省略 `mode` 时按目标运行状态选择 |
 | `@B 立即纠正当前错误` | 介入运行中的任务 | 是，steer |
 | `@B 把这份资料补充给他，不要打断` | 补充运行中上下文 | 是，inject |
@@ -335,7 +336,7 @@ Host 端插件配置使用 Cordis `Config` 的 `.volatile()` 字段。Harness se
 1. 完整 `SessionId` 是唯一地址，标题变化不改变目标；
 2. 普通 fork 不因存在 `parentSession` 被排除；
 3. 只有明确 `origin === "subagent"` 的真实子代理被过滤；
-4. `@B` 只触发 Harness 原生的有界只读快照，不发送、不唤醒 B；
+4. 引用 B 时，无论是否附带快照，都不会自动发送或唤醒 B。
 5. 用户未明确要求发送，且不存在已授权编排职责时，不调用消息工具；
 6. 本地投递省略模式时，运行中的目标用 `steer`，空闲或离线的目标用 `followup`。显式 `followup` 将消息排入独立的 FIFO turn。
 7. 显式 `steer` 支持已加载的空闲会话并唤醒目标。`inject` 只接受运行中的目标，且必须显式指定。
@@ -375,7 +376,7 @@ pnpm peers check
 
 2026-08-31 在 Harness `0.1.1-rc.2` 上使用两个 `DeepSeek-V4-Flash + Low` 会话完成真实浏览器冒烟：
 
-- Harness 原生 `@` 菜单可选 Session，并产生结构化引用与有界快照；
+- Harness 原生菜单可选择会话，身份引用与附带快照的引用都能提供准确的目标 ID。
 - A 通过插件发送唯一验证串，B 原样回传，双向 relay 卡片均正确显示；
 - 发送方跳转、复制 Session ID、设置开关与重置、跟随 Harness locale 均通过；
 - 模型可见的来源协议头在界面中隐藏，仅作为持久 source 的回复寻址投影。

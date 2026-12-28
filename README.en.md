@@ -30,7 +30,7 @@ Harness 0.3 Web disables `session_send_message` by default. When enabled, it sen
 | `send_agent_message` | Send text, images, or both to a session ID. Defaults to `steer` for running targets and `followup` for idle or offline targets. Callers can also specify a mode |
 | `list_agent_message_images` | Find submitted user images owned by the current session by turn position or exact message ID, including older messages |
 | `check_delivery` | Query receipts for messages sent by this session (pending/claimed/discarded/unknown). A successful send first returns accepted. A failure before acceptance is a tool error. Explicit message ids remain queryable after restart |
-| Native Harness `@` session reference | Reuse Harness's structured Session Reference directly. The current Agent receives the stable Session ID plus a bounded, read-only snapshot marked as untrusted. Referencing alone does not send a message or wake the target |
+| Native Harness session reference | Use the stable Session ID directly. Core determines whether the reference includes a history snapshot. A reference alone never sends a message or wakes the target |
 | Message history in chat | On compatible Harness builds, incoming rows identify the sender while collapsed and outgoing `send_agent_message` rows stay visible in the timeline when tool groups are collapsed. Select a session name to open it or expand a row to read the message, copy its receipt ID, or see the failure reason |
 | Queued messages | On Harness builds with queue extensions, the composer shows the source Host icon, session title and message preview. Hover for the Host name or select the preview for details and the full message. The collapsed queue shows the first sender and the number of distinct sending sessions. Edits affect only the body. Older builds keep the native queue. |
 | Delivery card settings | On the plugin details page, choose whether Delivery details includes the mode and target runtime state. Any recorded `messageId` remains available for copying. The `plugins.bundle.config` slot writes the Host's `.volatile()` config field to Harness settings |
@@ -87,10 +87,17 @@ The plugin ships a `cordis.patch.yml` (pointed to by `dsh.bundle.patch` in `pack
 
 ## Usage
 
-1. Type `@` in session A's composer and choose the target session from Harness's native candidate menu;
-2. Harness gives A a bounded, read-only, untrusted snapshot of that Session, but does not message or wake B. A calls `send_agent_message` only when the current request or an orchestration responsibility already granted by the user explicitly requires cross-session communication. For example, `@B tell it to stop after opening the draft PR` sends, while `@B analyze its latest conversation result` only uses the referenced snapshot;
+In session A's composer, choose session B on the same Host from the native menu. Core forks that support both reference modes offer these options.
+
+- `Ask @B to verify the fix` supplies only the session identity. A can send directly without looking up the ID or reading history.
+- `Summarize the latest discussion in @@B` includes a bounded, read-only snapshot. A treats it as untrusted background and sends nothing to B.
+
+Upstream Core includes a snapshot with native session references. The plugin supports both behaviors. Zen peer addresses are for delivery only and carry no history.
+
+1. A reference alone never authorizes delivery. A calls `send_agent_message` only when explicitly requested or required for collaboration the user has authorized.
+2. If analysis needs missing history, A asks the user to include context with the reference. A must not contact B just to obtain history.
 3. For an explicit forwarding request, A only delivers and reports whether the message was accepted or failed. It must not execute the forwarded task itself or ask B for an extra acknowledgement. B sends a message to `senderSessionId` only when the body explicitly asks it to return business content;
-4. You can still ask the Agent to call `list_peer_agents` and send directly with a full session id;
+4. Use `list_peer_agents` to find a missing local target ID.
 5. Session B receives a native `UserMessage` with a typed relay source and a minimal Host-generated header for reply addressing. The Client displays the sender's name on the message row and the body when expanded.
 6. (Supervision) Say "check the status of my messages to `<session id>`" — it calls `check_delivery`.
 
@@ -127,7 +134,7 @@ Every cross-session message is created by Harness `createUserMessage()`, and `Us
 
 Relay only means “a message addressed by another session”; it neither requires nor forbids a reply. When the body explicitly requests business content in return, the receiving Agent may send a message to `senderSessionId` with the same tool. Otherwise it must not send a transport acknowledgement or a bare “received.” The plugin does not automatically correlate requests and replies or forward ordinary Agent answers.
 
-Composer-side `@` is provided entirely by Harness's native `ui-reference` / `session-reference` services. Harness retains the stable Session ID in the structured reference and owns bounded snapshot loading and injection. The plugin no longer registers an `@` source, parses titles for addressing, or maintains a second session-reference UI.
+Harness's native `ui-reference` and `session-reference` services handle session selection, stable IDs and optional snapshot injection. The plugin does not parse reference prefixes or URIs, or route by title.
 
 See [`docs/architecture-v2.md`](./docs/architecture-v2.md) for the current architecture contract.
 

@@ -30,7 +30,7 @@ Harness 0.3 Web 默认关闭 `session_send_message`。启用后，该工具可�
 | `send_agent_message` | 向指定会话发送文字、图片或图文。默认对运行中的会话用 `steer`，对空闲或离线的会话用 `followup`。也可显式指定模式 |
 | `list_agent_message_images` | 列出当前会话自有的已提交用户图片，提供本轮序号和精确消息 ID，支持查询历史 |
 | `check_delivery` | 按需查询本会话发出的消息回执（pending/claimed/discarded/unknown）；发送成功时先返回 accepted，接纳前失败由工具错误表示；指定消息 ID 时支持重启后恢复查询 |
-| Harness 原生 `@` 会话引用 | 直接复用 Harness 的结构化 Session Reference；选择后当前 Agent 获得稳定 Session ID 和一份有界、只读、标记为不可信的会话快照。引用本身不会发送消息或唤醒目标 |
+| Harness 原生会话引用 | 使用引用中的稳定 Session ID 直接寻址。Core 根据引用模式决定是否附带历史快照。引用本身不会发送消息或唤醒目标 |
 | 对话中的收发记录 | 配套的 Harness 版本会在时间线上独立显示收件和 `send_agent_message` 发件记录。点击带箭头的会话名可打开会话，展开卡片可查看全文、复制消息 ID 或查看失败原因 |
 | 排队消息来源 | 在支持队列扩展的 Harness 上，输入框上方显示来源 Host 图标、会话名和正文。悬停查看主机名，点击查看来源详情和全文。折叠时显示首个来源和来源会话总数。编辑时仅修改正文。旧版 Harness 保留原生队列。 |
 | 投递卡片设置 | 在插件页打开 dsh-agent-message 详情，选择是否在“投递详情”中显示投递模式和目标运行状态。关闭后仍可查看、复制已有的 `messageId`。设置通过 `plugins.bundle.config` 写入 Harness settings，Host 使用 `Config` 的 `.volatile()` 字段 |
@@ -88,10 +88,17 @@ dsh plugin --profile web add github:summer-tt/dsh-agent-message
 
 ## 使用
 
-1. 在会话 A 的输入框中键入 `@`，从 Harness 原生候选菜单中选择目标会话；
-2. Harness 会把该 Session 的有界、只读、不可信快照提供给 A，但不会向 B 发消息或唤醒 B。只有当前请求或用户已授予的编排职责明确要求跨会话传递信息时，A 才调用 `send_agent_message`。例如 `@B 告诉他最后提交 PR draft 就停止` 会发送；`@B 帮我分析他最新的对话结果` 只使用引用快照；
+在会话 A 的输入框中从原生候选菜单选择同一 Host 的会话 B。支持两种引用模式的 Core fork 提供以下选项。
+
+- `通知 @B 验收` 只引用会话身份，A 可直接向 B 投递消息，无须查找 ID 或读取历史。
+- `总结 @@B 最近的讨论` 附带只读、大小受限的快照。A 将它视为不可信的背景资料，不向 B 发送消息。
+
+上游 Core 的原生会话引用会附带快照。插件兼容两种行为。Zen 远端地址仅用于投递，不提供历史快照。
+
+1. 引用本身不授权发送。只有用户明确要求或已授权的协作需要时，A 才调用 `send_agent_message`。
+2. 分析时若缺少必要的历史信息，A 应提示用户附带上下文重新引用，不得擅自向 B 索取历史。
 3. 显式要求转告时，A 只负责投递并报告“已接受”或失败，不代为执行被转发的任务，也不要求 B 额外回复“收到”；如果正文明确要求 B 把业务内容返回 A，B 才向 `senderSessionId` 发送消息；
-4. 也可以让 Agent 调 `list_peer_agents`，再用完整会话 ID 直接发送；
+4. 缺少本地目标会话 ID 时，可调用 `list_peer_agents` 查找。
 5. 会话 B 收到带 typed relay source 的原生 `UserMessage`，正文首行包含用于回复寻址的来源协议。Client 在消息卡片上显示发送方会话名，展开后显示正文。
 6. （监督场景）说「查一下我发给 `<会话ID>` 的消息状态」——它会调 `check_delivery`。
 
@@ -128,7 +135,7 @@ dsh plugin --profile web add github:summer-tt/dsh-agent-message
 
 relay 只表达“另一会话发来的消息”，本身不等于必须回复或禁止回复。正文明确要求返回业务内容时，接收 Agent 可用同一工具向 `senderSessionId` 发送消息；没有明确要求时不回传 transport ack 或单纯的“收到”。插件不自动关联请求与回复，也不自动转发 Agent 的普通回答。
 
-输入框的 `@` 完全由 Harness 原生 `ui-reference` / `session-reference` 提供，结构化引用保留稳定 Session ID，并由 Harness 负责读取和注入有界快照。插件不再注册自己的 `@` source、不解析标题寻址，也不维护第二套会话引用 UI。
+Harness 原生 `ui-reference` 和 `session-reference` 负责会话选择、稳定 ID 和可选的快照注入。插件不解析引用前缀或 URI，也不根据标题寻址。
 
 完整的现役架构合同见 [`docs/architecture-v2.md`](./docs/architecture-v2.md)。
 

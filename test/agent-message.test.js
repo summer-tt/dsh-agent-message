@@ -319,6 +319,18 @@ test('标题读取期间取消发送，不向目标 Inbox 写入消息', async (
   assert.equal(target.inbox.nextTurn.length, 0)
 })
 
+test('会话引用可直接寻址，缺少分析所需的快照时提示用户，不隐式发信', () => {
+  const { tools } = setup({ agents: [liveAgent('session-sender')] })
+  const send = tools.get('send_agent_message')
+  assert.match(tools.get('list_peer_agents').description, /缺少目标 ID 时调用/)
+  assert.match(send.description, /直接使用会话引用中的 Session ID/)
+  assert.match(send.description, /分析.*已提供的快照/)
+  assert.match(send.description, /缺少必要的历史.*提示用户.*附带上下文/)
+  assert.match(send.description, /不得仅为获取历史.*发送消息/)
+  assert.doesNotMatch(send.description, /仅查看 @会话|@@|read_session_context/)
+  assert.equal(tools.has('read_session_context'), false)
+})
+
 test('默认 followup 允许 idle 会话并进入独立下一 turn', async () => {
   const sender = liveAgent('session-sender')
   const target = liveAgent('session-target')
@@ -326,7 +338,6 @@ test('默认 followup 允许 idle 会话并进入独立下一 turn', async () =>
   const send = tools.get('send_agent_message')
 
   assert.match(send.description, /用户明确要求发送.*已授权的协作/)
-  assert.match(send.description, /仅查看 @会话 引用时.*快照/)
   assert.match(send.description, /明确要求回传业务结果.*已有授权范围.*senderSessionId 回复/)
   assert.match(send.parameters.properties.content.description, /已授权的协作可自行撰写/)
 
