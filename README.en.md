@@ -185,6 +185,10 @@ Ordinary sessions include regular forks and `rewind` replacements. Cross-Host di
 
 Use `list_session_hosts` and `list_session_targets` to discover addresses and capabilities without waking sessions. When `capabilities.createWithModel` is available, `create_session` accepts `modelSelection` with `provider`, `model` and optional `reasoningEffort`. The receiving Core validates the selected preset and model settings.
 
+Pass `title` to `create_session` to set a fixed title and skip the title LLM on a local or remote Host. You can also pass `modelSelection`. The receiving Host requires visible text within its title limit and rejects explicit titles unless it supports `capabilities.createWithTitle`. A later manual rename takes precedence.
+
+Omit `title` to let the receiving Core generate a title asynchronously from the first task body as executed. `capabilities.createWithAutoTitle` indicates an available title provider. The tool receipt reports availability in `autoTitleAvailable` before generation finishes. Older receivers can still create sessions and the tool reports `autoTitleAvailable: false`. Ordinary deliveries do not trigger initial naming.
+
 ## Limitations
 
 - The target session must be **non-archived** and present in local persistence. Delivery is also rejected if an offline target is archived while being looked up or resumed.
@@ -197,7 +201,7 @@ Use `list_session_hosts` and `list_session_targets` to discover addresses and ca
 - Omit `mode` to let the receiver choose `steer` for running targets and `followup` otherwise at enqueue time. Explicit `steer` reaches the next available step or wakes a loaded idle target. It rejects offline sessions. With the Host online, omitting `mode` or specifying `followup` automatically resumes an offline session. Explicit `followup` queues a separate turn. The first task from `create_session` always uses `followup`.
 - Check `capabilities.steer` in `list_session_targets`. Older peers reject explicit steering and use `followup` for omitted modes. After cancellation or timeout, retry with the same `requestId` and arguments, including whether `mode` was omitted. Changing the mode or body after insertion returns `REQUEST_CONFLICT`.
 - Remote `check_delivery` requires a `messageId`. Updated receivers report the original queue even after restart. `next-step` means `steer` and `next-turn` means `followup`. If the active turn is being canceled, Core can direct waking input to the next turn. A retry confirms the original insertion without enqueueing again.
-- Before creating a session, the receiving Host records a request digest in its profile. Retrying with different content returns `REQUEST_CONFLICT` even before the first message enters the Inbox. Hosts without a profile can verify unfinished requests only within the same plugin instance. Older empty sessions without a digest can still resume on retry.
+- Before creating a session, the receiving Host records a request digest in its profile. Changing the body or adding, removing or changing `title` on retry returns `REQUEST_CONFLICT` even before the first message enters the Inbox. Hosts without a profile cannot set an explicit title or initial model and can verify unfinished requests only within the same plugin instance. Older empty sessions without a digest can still resume on retry.
 
 ## License
 

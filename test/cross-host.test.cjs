@@ -223,7 +223,7 @@ test('steer rechecks peer identity and never falls back on cold targets', async 
   const host = makeHost()
   const request = routed('steer')
   const probe = { capabilitiesOnly: true }
-  assert.deepEqual(await host.remote('list', probe), { ok: true, capabilities: { steer: true, createWithModel: false } })
+  assert.deepEqual(await host.remote('list', probe), { ok: true, capabilities: { steer: true, createWithModel: false, createWithTitle: false, createWithAutoTitle: false } })
   assert.deepEqual(host.counters.titleReads, [])
   assert.equal((await host.remote('list', probe, { peerFingerprint: 'bad' })).code, 'FORBIDDEN')
   assert.equal((await host.remote('send', request, { peerFingerprint: 'bad' })).code, 'FORBIDDEN')
@@ -515,11 +515,143 @@ async function modelHost(t) {
   return makeHost(profile)
 }
 
+function installTitles(host) {
+  host.counters.titleWrites = 0
+  host.services.sessionTitle = {
+    supportsInitialTitleInput: () => true,
+    validateInitialTitle(title) {
+      if (!title.trim() || Buffer.byteLength(title.trim()) > 80) throw new Error('invalid title')
+      return title.trim()
+    },
+    setInitialTitle(session, title) {
+      let event = session.events.findLast(e => e.type === 'session/title')
+      if (!event) {
+        host.counters.titleWrites++
+        event = { seq: session.events.length, type: 'session/title', data: { title, source: { kind: 'user', by: 'agent' }, messageSeqs: [] } }
+        session.events.push(event)
+      }
+      return { ...event.data, eventSeq: event.seq, source: { kind: event.data.source.by ?? event.data.source.kind } }
+    },
+  }
+}
+
+const { content: initialContent, ...createIds } = createPayload
+const titled = { ...createIds, title: '  检查队列  ', initialContent }
+
+test('title capabilities, validation and ambiguous wire shapes fail before creation', async t => {
+  const host = await modelHost(t)
+  assert.equal((await host.remote('create', titled)).code, 'UNSUPPORTED')
+  installTitles(host)
+  const probe = { capabilitiesOnly: true }
+  assert.deepEqual((await host.remote('list', probe)).capabilities,
+    { steer: true, createWithModel: true, createWithTitle: true, createWithAutoTitle: true })
+  host.services.sessionTitle.supportsInitialTitleInput = () => false
+  assert.equal((await host.local('list', {})).capabilities.createWithAutoTitle, false)
+  for (const request of [{ ...titled, content: initialContent }, { ...createPayload, title: 'x' }, { ...createIds, initialContent },
+    ...[' ', '字'.repeat(27), null, false, 123].map(title => ({ ...titled, title }))]) {
+    assert.equal((await host.remote('create', request)).code, 'INVALID_REQUEST')
+  }
+  assert.equal((await host.remote('send', { ...sendPayload, title: 'injected' })).code, 'INVALID_REQUEST')
+  assert.equal(host.counters.create + host.counters.enqueue, 0)
+  assert.equal((await host.remote('create', titled)).ok, true)
+})
+
+test('explicit titles survive concurrent retries, changed arguments and a manual rename across restart', async t => {
+  for (const route of ['remote', 'local']) for (const operation of ['create', 'createWithModel']) {
+    const host = await modelHost(t)
+    installTitles(host)
+    const model = operation === 'create' ? {} : { modelSelection: explicitModel }
+    const request = { ...titled, ...model }
+    const invoke = args => host[route](operation, args)
+    const [created, replay] = await Promise.all([invoke(request), invoke(request)])
+    assert.equal(created.ok, true)
+    assert.deepEqual(replay, created)
+    const stored = host.sessions.get(created.sessionId)
+    assert.equal(stored.events.at(-2).data.title, '检查队列')
+    const message = latestInsert(host, created.sessionId)
+    assert.equal(message.source.senderTitle, sender.senderTitle)
+    assert.equal(message.source.initialSessionTitleInput, undefined)
+    assert.ok(message.content[0].text.endsWith('\n\n' + initialContent))
+    stored.events.push({ seq: stored.events.length, type: 'session/title', data: { title: '手动', source: { kind: 'user' } } })
+    host.restart()
+    assert.deepEqual(await invoke({ ...request, senderTitle: 'renamed sender' }), created)
+    assert.equal((await invoke({ ...request, title: 'changed' })).code, 'REQUEST_CONFLICT')
+    assert.equal((await invoke({ ...createPayload, ...model })).code, 'REQUEST_CONFLICT')
+    assert.equal(stored.events.at(-1).data.title, '手动')
+    assert.equal(host.counters.titleWrites, 1)
+    assert.equal(host.counters.enqueue, 1)
+    assert.equal(host.counters.resolve, 0)
+  }
+})
+
+test('automatic titles mark only the original create relay and preserve the legacy digest', async t => {
+  for (const route of ['remote', 'local']) for (const operation of ['create', 'createWithModel']) {
+    const host = await modelHost(t)
+    installTitles(host)
+    const model = operation === 'create' ? {} : { modelSelection: explicitModel }
+    const payload = { ...createPayload, ...model }
+    const created = await host[route](operation, payload)
+    assert.equal(created.autoTitleAvailable, true)
+    const { source, content } = latestInsert(host, created.sessionId)
+    const senderSessionId = route === 'local' ? sender.senderSessionId : `zr~${peerNodeId}~${sender.senderSessionId}`
+    const prefix = `<dsh-agent-message>${JSON.stringify({ senderSessionId })}</dsh-agent-message>\n\n`
+    assert.deepEqual(source.initialSessionTitleInput, { prefix })
+    assert.equal(source.kind, 'dsh-agent-message')
+    assert.equal(content[0].text, prefix + initialContent)
+    const oldFields = [operation, undefined, initialContent, ...(operation === 'create' ? [] : Object.values(explicitModel))]
+    assert.equal(source.requestDigest, require('node:crypto').createHash('sha256').update(JSON.stringify(oldFields)).digest('hex'))
+    assert.equal((await host[route](operation, { ...titled, ...model })).code, 'REQUEST_CONFLICT')
+    assert.equal((await host.remote('send', { ...sendPayload, initialSessionTitleInput: { prefix } })).ok, true)
+    assert.equal(latestInsert(host, sendPayload.targetSessionId).source.initialSessionTitleInput, undefined)
+    assert.equal(host.counters.titleWrites, 0)
+  }
+})
+
+test('title reservation survives failed attach and a title-only log before the first insertion', async t => {
+  const host = await modelHost(t)
+  installTitles(host)
+  host.controls.failAttach = true
+  assert.equal((await host.remote('create', titled)).code, 'CREATE_FAILED')
+  host.restart()
+  host.controls.failAttach = false
+  assert.equal((await host.remote('create', { ...titled, title: 'other' })).code, 'REQUEST_CONFLICT')
+  const resolve = host.services.sessionController.resolveAgent
+  host.services.sessionController.resolveAgent = async id => {
+    const result = await resolve(id)
+    result.agent.followup = () => { throw new Error('interrupted') }
+    return result
+  }
+  assert.equal((await host.remote('create', titled)).ok, false)
+  const [agent] = host.live.values()
+  await host.services.sessions.flush(agent.session)
+  assert.equal(host.counters.reserve, 0)
+  host.restart()
+  host.services.sessionController.resolveAgent = resolve
+  assert.equal((await host.remote('create', titled)).ok, true)
+  assert.equal(host.counters.titleWrites, 1)
+  assert.equal(host.counters.enqueue, 1)
+})
+
+test('a durable inbox entry alone does not confirm an explicit title on live or cold retry', async t => {
+  const host = await modelHost(t)
+  installTitles(host)
+  const flush = host.services.sessions.flush
+  host.services.sessions.flush = async session => {
+    await flush(session)
+    host.sessions.get(session.header.id).events[0].type = 'permission/preset'
+    return true
+  }
+  assert.equal((await host.remote('create', titled)).code, 'PERSISTENCE_FAILED')
+  host.restart()
+  assert.equal((await host.remote('create', titled)).code, 'PERSISTENCE_FAILED')
+  assert.equal(host.counters.enqueue, 1)
+})
+
 test('explicit model creation requires receiver support and Core validation only', async t => {
   const payload = { ...createPayload, modelSelection: explicitModel }
   assert.equal((await makeHost().remote('createWithModel', payload)).code, 'UNSUPPORTED')
   const host = await modelHost(t)
-  assert.deepEqual(await host.remote('list', { capabilitiesOnly: true }), { ok: true, capabilities: { steer: true, createWithModel: true } })
+  assert.deepEqual(await host.remote('list', { capabilitiesOnly: true }), { ok: true, capabilities: { steer: true, createWithModel: true, createWithTitle: false, createWithAutoTitle: false } })
   assert.deepEqual(host.counters.titleReads, [])
   assert.equal((await host.remote('list', {})).capabilities.createWithModel, true)
   assert.equal((await host.remote('create', payload)).code, 'INVALID_REQUEST')

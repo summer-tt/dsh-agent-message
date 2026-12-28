@@ -145,6 +145,7 @@ test('远端工具用调用会话身份发送，丢失回执时保留原请求 I
   }, { agent })
   assert.equal(created.address, `zr~${peerNodeId}~created`)
   assert.equal(created.requestId, 'create-1')
+  assert.equal(created.autoTitleAvailable, false)
   const delivery = await tools.get('check_delivery').execute({ to, messageId: sent.messageId }, { agent })
   assert.equal(delivery.entries[0].state, 'claimed')
   assert.equal(calls[3].payload.senderSessionId, 'session-sender')
@@ -152,6 +153,35 @@ test('远端工具用调用会话身份发送，丢失回执时保留原请求 I
   online = false
   const unverified = await send.execute(args, { agent })
   assert.equal(Object.hasOwn(unverified, 'targetHostFingerprint'), false)
+})
+
+test('跨 Host 显式标题与模型独立协商，旧版接收端不能忽略标题后继续创建', async () => {
+  const agent = liveAgent('sender')
+  const requests = []
+  const capabilities = { createWithModel: true }
+  const { tools } = setup({ agents: [agent], services: { zenRemote: { agentSessions: {
+    supportsCreateWithModel: true,
+    async invoke(_peer, operation, payload) {
+      if (operation === 'list') return { ok: true, capabilities }
+      requests.push({ operation, payload })
+      return { ok: true, sessionId: 'target', messageId: 'first' }
+    },
+  } } } })
+  const create = tools.get('create_session')
+  const args = { peerNodeId: 'abababab', workspaceId: 'ws', title: '目标标题', content: '任务', requestId: 'req' }
+  await assert.rejects(create.execute(args, { agent }), /UNSUPPORTED/)
+  assert.equal(requests.length, 0)
+  capabilities.createWithTitle = true
+  for (const modelSelection of [undefined, { provider: 'provider', model: 'model' }]) {
+    await create.execute(modelSelection ? { ...args, modelSelection } : args, { agent })
+    const { operation, payload } = requests.at(-1)
+    assert.equal(operation, modelSelection ? 'createWithModel' : 'create')
+    assert.equal(payload.title, args.title)
+    assert.equal(payload.senderTitle, '发送者')
+    assert.equal(payload.initialContent, args.content)
+    assert.equal(Object.hasOwn(payload, 'content'), false)
+    assert.deepEqual(payload.modelSelection, modelSelection)
+  }
 })
 
 test('跨 Host 先确认 steer 能力，旧端不能把显式 steer 当作 followup 投递', async () => {

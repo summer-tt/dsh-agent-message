@@ -186,12 +186,14 @@ pnpm peers check
 
 - 用 `list_session_hosts` 查可用 peer，再用 `list_session_targets` 查工作区、preset 和会话地址。查询列表不会唤醒会话。
 - `create_session` 在当前 Host 或指定 peer 的工作区创建独立会话，首条任务使用 `followup`。`send_agent_message` 接受本地 Session ID 和远端地址 `zr~<peerNodeId>~<sessionId>`。回复使用 relay 提供的 `senderSessionId`。
+- 给 `create_session` 传入 `title` 可直接设置新会话标题并跳过标题 LLM，也可同时指定 `modelSelection`。标题须包含可见文字且符合目标 Core 的长度限制。`list_session_targets` 的 `capabilities.createWithTitle` 表示能否指定标题。目标不支持时请求会失败，用户后续改名优先。
+- 省略 `title` 时，支持自动命名的目标 Host 依据首条任务实际执行的正文生成标题。`capabilities.createWithAutoTitle` 表示当前是否有可用的标题 provider。创建回执中的 `autoTitleAvailable` 只说明这条任务能否使用自动命名，标题生成异步执行。旧版接收端仍可创建会话，工具会返回 `autoTitleAvailable: false`。普通投递不会触发初始命名。
 - 跨 Host 只投递文本。省略 `mode` 时，接收端在入箱前检查目标状态，运行中用 `steer`，其余用 `followup`。显式 `followup` 始终排入新一轮。目标 Host 在线、会话离线时，省略模式或使用 `followup` 都能自动恢复会话。`inject` 和图片只适用于本 Host。
 - 显式 `steer` 在最近可处理的步骤介入，也能唤醒已加载的空闲会话。离线目标和缺少 `capabilities.steer` 的旧版对端会拒绝显式 `steer`。
 - 如需指定首轮模型，给 `create_session` 传入 `modelSelection: { provider, model, reasoningEffort? }`。`list_session_targets` 返回 `capabilities.createWithModel`。目标 Core 校验 preset、模型和推理档位，记录会话模型后再接收首条任务。旧版对端继续支持省略模型的创建请求。显式模型请求在对端不支持时会报错。
 - 已有会话和新建会话的 Composer 均可用 `@` 查找本地会话与当前列表中可见的远端会话。选择同 Host 会话时插入原生会话引用。选择 Zen peer 会话时插入可用于投递的地址，选中这条地址本身不会读取对端历史。普通配对或缺少已确认路由的目标会标记为不可投递。
 - 创建和远端投递超时或取消后，使用同一个 `requestId` 和同一组参数重试。取消会停止尚未开始的投递。已创建的会话会保留，已入箱的消息仍会完成持久化校验。`check_delivery` 查询远端回执时需要 `messageId`。已入箱和已认领均不能证明任务已完成。
-- 新建会话前，接收端会在 profile 中保存请求摘要。即使首条消息尚未入箱，重试时改动正文也会返回 `REQUEST_CONFLICT`。没有 profile 的宿主只能在当前插件实例存续期间核对未完成请求。旧版留下的空会话没有摘要，仍允许按原请求恢复。
+- 新建会话前，接收端会在 profile 中保存请求摘要。即使首条消息尚未入箱，重试时改动正文或增删、修改 `title` 也会返回 `REQUEST_CONFLICT`。没有 profile 的宿主不支持指定标题和初始模型，只能在当前插件实例存续期间核对未完成请求。旧版留下的空会话没有摘要，仍允许按原请求恢复。
 - 创建和投递不会共享会话历史。若要让另一台机器在 Zen Remote 会话列表里看到这个会话，使用 Zen Remote 的单会话分享功能。
 
 ## 限制

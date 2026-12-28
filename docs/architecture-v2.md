@@ -264,7 +264,13 @@ stateDiagram-v2
 - 调用 Core 创建会话前，先按确定性的会话 ID 保存请求摘要、preset 和工作区路径。未配置 profile 时，未完成的普通创建请求只在当前插件实例的生命周期内保留摘要。无预留的旧版普通会话仍可按原规则重试。
 - 正常通信必须保持 Session 在侧边栏、`@` 列表和 Harness store 中可见。
 
-插件不得归档、取消归档、改标题或删除目标 Session。一次消息只改变目标 Inbox 和正常运行状态。
+普通投递只改变目标 Inbox 和正常运行状态。插件不得归档、取消归档、重命名或删除已有会话。
+
+### 8.3 创建会话时的标题
+
+- 本机和远端共用 `create` 和 `createWithModel` 处理逻辑。`senderTitle` 始终描述发送方。显式 `title` 与 `initialContent` 成对传输，省略 `content`，即使能力查询后接收端降级，旧版也会因缺少正文而在创建前拒绝请求。`createWithTitle` 需要持久化预留记录及 Core 的初始标题校验和设置接口。
+- 显式请求将原始标题追加到请求摘要的输入中，会话 ID 和消息 ID 算法保持不变。接收端先调用 `validateInitialTitle()` 校验，在最终入箱检查和限流通过后同步调用 `setInitialTitle()`，只在无标题时写入。成功回执要求持久化日志在首次入箱前已有初始标题或用户手动标题。重试只核对原记录，保留后续改名。
+- 省略标题时沿用原正文和摘要。接收端只在创建请求的首条消息上写入 `source.initialSessionTitleInput = { prefix }`，其中 `prefix` 包含完整协议头和两个换行。Core 依据最终接受的正文命名，队列编辑不产生第二份正文。`createWithAutoTitle` 来自目标 Core 的 `supportsInitialTitleInput()`，回执 `autoTitleAvailable` 还要求首次入箱记录带有命名标记。标题 LLM 不阻塞入箱确认。
 
 ## 9. 回复语义
 
@@ -348,7 +354,7 @@ Host 端插件配置使用 Cordis `Config` 的 `.volatile()` 字段。Harness se
 13. `claimed`、idle 和普通 assistant 输出都不等于业务完成；
 14. 离线目标通过公开恢复接口加载后只接受 `followup`。
 15. cold Session 完成后保持正常可见，不因 idle dispose 从侧边栏或 `@` 消失；
-16. 插件不修改归档、标题、血缘和其他 Session 产品属性；
+16. 仅创建新会话时可通过 Core 指定初始标题，插件不修改已有标题、归档状态和血缘关系；
 17. Client DOM 美化失效时，消息投递、来源和权限仍然正确；
 18. 当前没有第二份 Inbox、spool 或自动回复状态机。
 
