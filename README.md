@@ -53,7 +53,7 @@ Harness 0.3 Web 默认关闭 `session_send_message`。启用后，该工具可�
 |---|---|
 | （省略 `mode`） | 目标正在运行时用 `steer`，空闲或离线时用 `followup` |
 | `followup` | 排入独立的新 turn。离线时先自动恢复目标 |
-| `steer` | 在最近可处理的步骤边界介入。目标已加载且空闲时，唤醒目标并开启新 turn |
+| `steer` | Host 在线时按需加载离线会话。唤醒空闲目标并开启新 turn，或在运行中目标最近可处理的步骤边界介入 |
 | `inject` | 不打断当前目标，静默补充下一步上下文（仅 `running` 会话） |
 
 **归档会话和真实子代理一律拒绝发送**；普通 fork 仍是独立会话，可以发送。发给自己也会被拒绝。
@@ -122,8 +122,8 @@ dsh plugin --profile web add github:summer-tt/dsh-agent-message
 `send_agent_message` 的投递路径：
 
 - **默认在线投递**。Host 通过 `agents` 注册表查询目标。目标正在运行时调用 `steer()`，在最近可处理的步骤边界介入。目标空闲时调用 `followup()`，排入独立的新 turn。
-- **显式选择模式**。要求排入独立的新 turn 时指定 `followup`。只补充下一步上下文时指定 `inject`。已加载的目标可以使用 `steer`，只有运行中的目标可以使用 `inject`。离线目标只支持 `followup`。
-- **离线普通消息**。插件通过 `sessionController.resolveAgent()` 恢复目标。Core 合并并发恢复请求，保留已记录的模型选择并管理 Agent 的生命周期。取消发送会立即停止等待，不会撤回其他调用共享的恢复操作。插件在 `followup()` 前复查目标是否仍已加载、未归档且允许接收消息。仅当 Host 未组合 `sessionController` 服务时，本地投递才使用 `agents.resume()`，插件卸载时释放自己持有的 handle。若服务存在但接口不可用，插件停止恢复。
+- **显式选择模式**。要求排入独立的新 turn 时指定 `followup`。需要尽快处理时指定 `steer`。只有运行中的目标可以使用 `inject` 补充下一步上下文。
+- **离线普通消息**。插件通过 `sessionController.resolveAgent()` 恢复目标。Core 合并并发恢复请求，保留已记录的模型选择并管理 Agent 的生命周期。取消发送会立即停止等待，不会撤回其他调用共享的恢复操作。插件在 `followup()` 或 `steer()` 前复查目标是否仍已加载、未归档且允许接收消息。仅当 Host 未组合 `sessionController` 服务时，本地投递才使用 `agents.resume()`，插件卸载时释放自己持有的 handle。若服务存在但接口不可用，插件停止恢复。
 
 插件通过 `sessionQuery.listSessions()` 和 `readTitleSnapshots()` 查找会话。`SessionId` 是唯一地址。`parentSession` 只记录分叉血缘，只有 `origin: subagent` 才标识子代理。离线日志和图片来源优先使用 `observeSession()`，在观察游标范围内用 `data.readEvents()` 读取，随后释放观察对象。缺少观察接口时使用 `readSession()`。
 
@@ -189,7 +189,7 @@ pnpm peers check
 - 给 `create_session` 传入 `title` 可直接设置新会话标题并跳过标题 LLM，也可同时指定 `modelSelection`。标题须包含可见文字且符合目标 Core 的长度限制。`list_session_targets` 的 `capabilities.createWithTitle` 表示能否指定标题。目标不支持时请求会失败，用户后续改名优先。
 - 省略 `title` 时，支持自动命名的目标 Host 依据首条任务实际执行的正文生成标题。`capabilities.createWithAutoTitle` 表示当前是否有可用的标题 provider。创建回执中的 `autoTitleAvailable` 只说明这条任务能否使用自动命名，标题生成异步执行。旧版接收端仍可创建会话，工具会返回 `autoTitleAvailable: false`。普通投递不会触发初始命名。
 - 跨 Host 只投递文本。省略 `mode` 时，接收端在入箱前检查目标状态，运行中用 `steer`，其余用 `followup`。显式 `followup` 始终排入新一轮。目标 Host 在线、会话离线时，省略模式或使用 `followup` 都能自动恢复会话。`inject` 和图片只适用于本 Host。
-- 显式 `steer` 在最近可处理的步骤介入，也能唤醒已加载的空闲会话。离线目标和缺少 `capabilities.steer` 的旧版对端会拒绝显式 `steer`。
+- 从 `1.6.6+7.2` 起，接收端也会为显式 `steer` 加载离线普通会话，无需先打开页面。旧版可能支持 `steer` 但返回 `TARGET_OFFLINE`，请升级接收端或待会话加载后重试。缺少 `capabilities.steer` 时发送端直接拒绝。两种情况均不会自动改用 `followup`。Host 不可达时请先恢复连接。
 - 如需指定首轮模型，给 `create_session` 传入 `modelSelection: { provider, model, reasoningEffort? }`。`list_session_targets` 返回 `capabilities.createWithModel`。目标 Core 校验 preset、模型和推理档位，记录会话模型后再接收首条任务。旧版对端继续支持省略模型的创建请求。显式模型请求在对端不支持时会报错。
 - 已有会话和新建会话的 Composer 均可用 `@` 查找本地会话与当前列表中可见的远端会话。选择同 Host 会话时插入原生会话引用。选择 Zen peer 会话时插入可用于投递的地址，选中这条地址本身不会读取对端历史。普通配对或缺少已确认路由的目标会标记为不可投递。
 - 创建和远端投递超时或取消后，使用同一个 `requestId` 和同一组参数重试。取消会停止尚未开始的投递。已创建的会话会保留，已入箱的消息仍会完成持久化校验。`check_delivery` 查询远端回执时需要 `messageId`。已入箱和已认领均不能证明任务已完成。

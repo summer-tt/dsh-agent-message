@@ -235,10 +235,30 @@ test('steer rechecks peer identity and never falls back on cold targets', async 
   host.controls.afterRead = undefined
   host.peers[0].online = true
   host.restart()
-  assert.equal((await host.remote('send', request)).code, 'TARGET_OFFLINE')
   assert.equal(host.counters.resolve, 0)
   assert.equal(host.counters.enqueue, 0)
-  assert.equal((await host.remote('send', routed('auto'))).mode, 'followup')
+  const [first, retry] = await Promise.all([host.remote('send', request), host.remote('send', request)])
+  assert.equal(first.mode, 'steer')
+  assert.equal(retry.messageId, first.messageId)
+  host.restart()
+  assert.equal((await host.remote('send', request)).targetRuntimeStatus, 'offline')
+  assert.equal(host.counters.resolve, 1)
+  assert.equal(host.counters.enqueue, 1)
+  assert.equal((await host.remote('send', routed('auto'))).code, 'REQUEST_CONFLICT')
+  assert.equal((await host.remote('send', routed('auto', 'another'))).mode, 'followup')
+})
+
+test('cold steer stops on failed resume or a peer change during resume', async () => {
+  const host = makeHost()
+  host.restart()
+  const controller = host.services.sessionController
+  const resolve = controller.resolveAgent
+  controller.resolveAgent = async () => ({ error: { code: 'session/writer-held' } })
+  assert.equal((await host.remote('send', routed('steer'))).code, 'TARGET_UNAVAILABLE')
+  controller.resolveAgent = resolve
+  host.controls.beforeResolve = () => { host.peers[0].online = false }
+  assert.equal((await host.remote('send', routed('steer'))).code, 'FORBIDDEN')
+  assert.equal(host.counters.enqueue, 0)
 })
 
 test('a canceled turn rejects steering before Core can move it to next-turn', async () => {

@@ -189,6 +189,7 @@ test('跨 Host 先确认 steer 能力，旧端不能把显式 steer 当作 follo
   const args = { to: 'zr~aabbccdd~target', content: 'side task', requestId: 'mode-test' }
   let capable = false
   let dropMode = false
+  let coldLegacy = false
   const sends = []
   const { tools } = setup({ agents: [agent], services: { zenRemote: { agentSessions: {
     async invoke(_peer, operation, payload) {
@@ -197,6 +198,7 @@ test('跨 Host 先确认 steer 能力，旧端不能把显式 steer 当作 follo
         return { ok: true, capabilities: capable ? { steer: true } : {} }
       }
       sends.push(payload)
+      if (coldLegacy) return { ok: false, code: 'TARGET_OFFLINE', message: '请省略 mode 或使用 followup' }
       const receipt = { ok: true, messageId: 'receipt', state: 'accepted' }
       return capable && !dropMode ? { ...receipt, mode: payload.mode === 'followup' ? 'followup' : 'steer' } : receipt
     },
@@ -218,6 +220,11 @@ test('跨 Host 先确认 steer 能力，旧端不能把显式 steer 当作 follo
   assert.match(tool.output.render(args, sent)[0].text, /steer/)
   dropMode = true
   await assert.rejects(send('steer'), /mode-test/)
+  coldLegacy = true
+  const before = sends.length
+  await assert.rejects(send('steer'), /TARGET_OFFLINE.*升级.*mode-test/)
+  assert.equal(sends.length, before + 1)
+  assert.equal(sends.at(-1).mode, 'steer')
 })
 
 test('self-node zr 地址归一化为本地 Session，并覆盖列表、创建和回执查询', async () => {
@@ -513,27 +520,29 @@ test('idle 会话拒绝 inject 且不改变 Inbox', async () => {
   assert.equal(target.wakeCount, 0)
 })
 
-test('离线会话拒绝 inject 和 steer 且不会被恢复', async () => {
+test('离线会话拒绝 inject，显式 steer 恢复后只入下一步一次', async () => {
   const sender = liveAgent('session-sender')
+  const target = liveAgent('session-target')
   let resumes = 0
   const { tools } = setup({
     agents: [sender],
     services: {
       sessionQuery: { readSession: async () => ({ session: { id: 'session-target' }, events: [] }) },
-      resumeAgent: async () => { resumes += 1 },
+      resumeAgent: async () => { resumes += 1; return { agent: target, dispose() {} } },
     },
   })
   const send = tools.get('send_agent_message')
 
   await assert.rejects(
     send.execute({ to: 'session-target', content: '安静背景', mode: 'inject' }, { agent: sender }),
-    /目标离线.*只支持 followup.*无法使用 inject/,
-  )
-  await assert.rejects(
-    send.execute({ to: 'session-target', content: '立即纠正', mode: 'steer' }, { agent: sender }),
-    /目标离线.*只支持 followup.*无法使用 steer/,
+    /目标离线.*无法使用 inject/,
   )
   assert.equal(resumes, 0)
+  const reply = await send.execute({ to: target.id, content: '立即纠正', mode: 'steer' }, { agent: sender })
+  assert.equal(resumes, 1)
+  assert.equal(reply.mode, 'steer')
+  assert.deepEqual(target.inbox.nextStep.map(m => m.id), [reply.messageId])
+  assert.equal(target.inbox.nextTurn.length, 0)
 })
 
 test('发送工具投递不可变的原生 relay UserMessage 并返回同一 ID', async () => {
@@ -1704,8 +1713,8 @@ test('本地并发发送委托 Core 共享恢复，插件卸载不释放 Core �
   assert.equal(harness.agentMap.get(target.id), target)
 })
 
-for (const stage of ['归档', '目标卸载', '插件卸载', 'Core 拒绝']) {
-  test(`Core 恢复期间${stage}时不得绕过校验或回退投递`, async () => {
+for (const mode of ['followup', 'steer']) for (const stage of ['归档', '目标卸载', '插件卸载', 'Core 拒绝']) {
+  test(`${mode} 在 Core 恢复期间${stage}时不得绕过校验或回退投递`, async () => {
     const agent = liveAgent('sender')
     const target = liveAgent('target')
     const archivedSessionIds = []
@@ -1722,7 +1731,7 @@ for (const stage of ['归档', '目标卸载', '插件卸载', 'Core 拒绝']) {
         return { agent: target }
       } },
     } })
-    await assert.rejects(harness.tools.get('send_agent_message').execute({ to: target.id, content: 'test' }, { agent }), /归档|卸载|其他写者持有/)
+    await assert.rejects(harness.tools.get('send_agent_message').execute({ to: target.id, content: 'test', mode }, { agent }), /归档|卸载|其他写者持有/)
     assert.equal(fallback, 0)
     assert.equal(target.wakeCount, 0)
   })
@@ -1912,6 +1921,11 @@ test('Zen PeerMux 双 Host 取消、卸载与离线重试只产生一条持久�
   let stored = []
   const receiver = agents => setup({ agents, services: {
     zenRemote: b,
+    sessionController: { async resolveAgent(id) {
+      assert.equal(id, target.id)
+      host.agentMap.set(id, target)
+      return { agent: target }
+    } },
     workspaceRegistry: { list: () => [], archivedSessionIds: [] },
     sessions: { async flush(session) {
       started.resolve()
@@ -1976,12 +1990,12 @@ test('Zen PeerMux 双 Host 取消、卸载与离线重试只产生一条持久�
 
     const route = (mode, requestId) => sender.tools.get('send_agent_message').execute(
       { to, content: 'peer mode', requestId, ...(mode ? { mode } : {}) }, { agent })
-    await assert.rejects(route('steer', 'cold-steer'), /TARGET_OFFLINE/)
     target.session.append(stored[1])
-    target.status = 'running'
     target.steer = message => target.session.append({ seq: target.session.events.length, ...spliced('next-step', [message]) })
     target.followup = message => target.session.append({ seq: target.session.events.length, ...spliced('next-turn', [message]) })
-    host.agentMap.set(target.id, target)
+    assert.equal((await route('steer', 'cold-steer')).mode, 'steer')
+    assert.equal(stored.at(-1).data.target, 'next-step')
+    target.status = 'running'
     for (const [mode, expected] of [['steer', 'next-step'], ['followup', 'next-turn'], [undefined, 'next-step']]) {
       const key = mode ?? 'default'
       const reply = await route(mode, key)

@@ -11,6 +11,16 @@ export const inject = ['agents', 'tools', 'sessionController', 'sessionQuery']
 // A deliberately unregistered provider lets the real Inbox claim messages offline.
 const selection = { provider: 'integration-offline', model: 'fixture' }
 
+function assertSingleWake(events, id) {
+  const index = events.findIndex(event => event.type === 'agent/inbox/spliced' && event.data.inserted.some(m => m.id === id))
+  assert.ok(index >= 0)
+  const after = events.slice(index)
+  assert.equal(after.filter(event => event.type === 'turn/start').length, 1)
+  const messages = after.filter(event => event.type === 'user/message' && event.data.id === id)
+  assert.equal(messages.length, 1)
+  return messages[0].data
+}
+
 // The peer uses Zen's signed transport, while the receiver uses the installed
 // plugin and real Core persistence. Only the transport between peers is in memory.
 async function verifyPeer(ctx, receiver, phase) {
@@ -24,17 +34,18 @@ async function verifyPeer(ctx, receiver, phase) {
     const listed = await invoke('list', {})
     assert.equal(listed.sessions.find(row => row.id === receiver)?.state, 'offline')
     const ids = { senderSessionId: 'session-peer', targetSessionId: receiver }
-    const payload = { ...ids, senderTitle: 'Zen', requestId: phase, content: phase, mode: 'followup' }
+    const payload = { ...ids, senderTitle: 'Zen', requestId: phase, ...(phase === 'peer'
+      ? { steerContent: phase, mode: 'steer' } : { content: phase, mode: 'followup' }) }
     const sent = await invoke('send', payload)
     assert.equal(sent.state, 'accepted', JSON.stringify(sent))
+    assert.equal(sent.mode, payload.mode)
     assert.equal((await invoke('send', payload)).messageId, sent.messageId)
     const agent = ctx.agents.get(receiver)
     assert.equal(agent.model.current()?.model, selection.model)
     await agent.whenIdle()
     assert.equal((await invoke('delivery', { ...ids, messageId: sent.messageId })).state, 'claimed')
-    const messages = (await agent.session.readEvents()).filter(event => event.type === 'user/message' && event.data.id === sent.messageId)
-    assert.equal(messages.length, 1)
-    assert.equal(messages[0].data.source.senderHostFingerprint, b.agentSessions.peers()[0].peerFingerprint)
+    const message = assertSingleWake(await agent.session.readEvents(), sent.messageId)
+    assert.equal(message.source.senderHostFingerprint, b.agentSessions.peers()[0].peerFingerprint)
   } finally {
     for (const close of cleanup) await close()
   }
@@ -88,6 +99,11 @@ async function verify(ctx) {
     assert.equal(await receipt(session.fork, session.childMessage), 'claimed')
     assert.equal(ctx.agents.get(receiver), undefined)
     assert.equal(ctx.agents.get(session.fork), undefined)
+    const sent = await call('send_agent_message', { to: receiver, content: 'Cold steer', mode: 'steer' })
+    assert.equal(sent.mode, 'steer')
+    await ctx.agents.get(receiver).whenIdle()
+    assert.equal(await receipt(receiver, sent.messageId), 'claimed')
+    assertSingleWake(await ctx.agents.get(receiver).session.readEvents(), sent.messageId)
     return
   }
 

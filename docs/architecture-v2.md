@@ -211,14 +211,14 @@ Relay 使用 Harness 原生 `UserMessage`：
 | 模式 | 用户语义 | 目标状态 | Harness 行为 |
 |---|---|---|---|
 | `followup` | 排队的新任务 | running / idle / offline | running 时等待当前任务结束后形成独立 turn；idle 时立即开始；offline 时先 `resume` 再投递 |
-| `steer` | 尽快处理消息 | running / idle | 进入 `next-step`。运行中在最近可处理的步骤边界领取，空闲时唤醒目标并在新 turn 的第一步领取 |
+| `steer` | 尽快处理消息 | running / idle / offline | 离线时先恢复。运行中在最近可处理的步骤边界领取，空闲时唤醒目标并在新 turn 的第一步领取 |
 | `inject` | 不改变当前目标，只补充背景 | **仅 running** | 插入 next-step，不额外 wake，在下一步骤读取 |
 
 规则：
 
 1. 省略 `mode` 时，由 Host 在投递时读取目标运行状态。运行中的目标用 `steer`，空闲或离线的目标用 `followup`。
 2. Agent 根据用户意图指定模式。例如要求排入独立 turn 时指定 `followup`，只补充上下文时指定 `inject`。
-3. Host 校验目标是否支持显式指定的模式。已加载的空闲会话支持 `steer` 和 `followup`，离线会话只支持 `followup`。Client 展示的状态只作参考。
+3. Host 校验目标是否支持显式指定的模式。空闲和离线会话支持 `steer` 和 `followup`。Client 展示的状态只作参考。
 4. `steer` 在 Harness 可处理的最近步骤边界介入。`inject` 将上下文排入下一步骤，且不会唤醒目标。
 
 跨 Host 使用 Zen 的 `list` 和 `send`。显式 `steer` 先检查 `capabilities.steer`，再将正文放入 `steerContent` 并省略 `content`，确保即使接收端在两次调用之间退回旧版，也会因缺少正文而拒绝请求。新发送端把省略的工具参数编码为 `mode: "auto"`。旧发送端没有模式字段，接收端保留其 `followup` 语义。
@@ -227,7 +227,7 @@ Relay 使用 Harness 原生 `UserMessage`：
 
 跨 Host 的列表、投递、恢复和回执查询统一按会话头判断目标类型。只允许 `origin` 缺省或为 `rewind` 的未归档会话，普通 fork 的 `parentSession` 不影响投递。
 
-接收端在目标会话的串行队列中复核 peer 身份和 Agent 实例。新消息省略模式或指定 `followup` 时可自动恢复离线会话。显式 `steer` 不会触发离线恢复。请求摘要区分自动选择和两种显式模式，`followup` 兼容原摘要。消息 ID 的计算方式保持不变。重试以首次入箱记录确定实际模式，即使目标已离线也可核对持久回执。Core 在取消中的 turn 不再接收新输入时可能将唤醒消息排入 `next-turn`，此时回执显示 `followup`。
+接收端在目标会话的串行队列中复核 peer 身份和 Agent 实例。新消息省略模式或指定 `followup`、`steer` 时均可自动恢复离线会话。旧接收端返回 `TARGET_OFFLINE` 时保持原模式并提示升级。请求摘要区分自动选择和两种显式模式，`followup` 兼容原摘要。消息 ID 的计算方式保持不变。重试以首次入箱记录确定实际模式，即使目标已离线也可核对持久回执。Core 在取消中的 turn 不再接收新输入时可能将唤醒消息排入 `next-turn`，此时回执显示 `followup`。
 
 ## 8. Cold Session 与生命周期
 
@@ -345,14 +345,14 @@ Host 端插件配置使用 Cordis `Config` 的 `.volatile()` 字段。Harness se
 4. 引用 B 时，无论是否附带快照，都不会自动发送或唤醒 B。
 5. 用户未明确要求发送，且不存在已授权编排职责时，不调用消息工具；
 6. 本地投递省略模式时，运行中的目标用 `steer`，空闲或离线的目标用 `followup`。显式 `followup` 将消息排入独立的 FIFO turn。
-7. 显式 `steer` 支持已加载的空闲会话并唤醒目标。`inject` 只接受运行中的目标，且必须显式指定。
+7. 显式 `steer` 支持唤醒空闲会话。`inject` 只接受运行中的目标，且必须显式指定。
 8. 每条 relay 只有一个 Harness 原生 MessageId；
 9. Agent 消息明确标记真实 sender Session，不能冒充真人授权；
 10. A 只报告可证明的投递状态，不代替 B 回答；
 11. B 不发送 transport ack，只有正文要求时才回传业务内容；
 12. B 的回复不会自动触发 A 再向 B 发消息；
 13. `claimed`、idle 和普通 assistant 输出都不等于业务完成；
-14. 离线目标通过公开恢复接口加载后只接受 `followup`。
+14. 离线目标通过公开恢复接口加载后接受 `followup` 和 `steer`。
 15. cold Session 完成后保持正常可见，不因 idle dispose 从侧边栏或 `@` 消失；
 16. 仅创建新会话时可通过 Core 指定初始标题，插件不修改已有标题、归档状态和血缘关系；
 17. Client DOM 美化失效时，消息投递、来源和权限仍然正确；
