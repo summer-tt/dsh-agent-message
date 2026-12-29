@@ -510,8 +510,9 @@ test('typed 收件按消息所属 Zen Host 跳转，拒绝其他 Host、同名�
       assert.equal(links(pending).length, 0)
       options.phase = 'ready'
       const unlisted = render()
-      assert.match(textOf(unlisted), /投递时标题.*无法打开此会话/)
-      assert.doesNotMatch(textOf(unlisted), /本机同 ID|另一 Host 同 ID/)
+      assert.match(textOf(unlisted), /投递时标题/)
+      assert.doesNotMatch(textOf(unlisted), /无法打开此会话|本机同 ID|另一 Host 同 ID/)
+      assert.match(textOf(render('missing', 'local-owner')), /无法打开此会话/)
       assert.equal(links(unlisted).length, 0)
       options.sessions[target] = { title: '修改协调者的发送方' }
       ids.push(target)
@@ -521,9 +522,20 @@ test('typed 收件按消息所属 Zen Host 跳转，拒绝其他 Host、同名�
       assert.equal(h.opened.at(-1), target)
       const openedCount = h.opened.length
       ids.pop()
+      const staleUpdates = []
+      options.onState = value => staleUpdates.push(value)
       links(available)[0].props.onClick()
+      delete options.onState
+      assert.deepEqual(staleUpdates, [], '旧链接不能留下重连后仍显示的失败状态')
       assert.equal(h.opened.length, openedCount)
-      assert.equal(links(render()).length, 0)
+      const disconnected = render()
+      assert.equal(links(disconnected).length, 0)
+      assert.doesNotMatch(textOf(disconnected), /无法打开此会话/)
+      ids.push(target)
+      links(render())[0].props.onClick()
+      assert.equal(h.opened.length, openedCount + 1)
+      assert.equal(h.opened.at(-1), target)
+      ids.pop()
       assert.equal(links(render(remoteTwin)).length, 0)
       assert.equal(links(render(sender, null)).length, 0)
       delete options.sessions[target]
@@ -621,7 +633,13 @@ test('发件按当前 Zen Host 解析目标，旧记录随正确会话目录更�
     delete projections[target]
     const resultOnly = render({ args: { complete: () => false }, meta: { to: raw, targetTitle: '投递时标题', messageId: 'receipt-1' } })
     assert.match(textOf(resultOnly), /投递时标题/)
-    assert.doesNotMatch(textOf(resultOnly), /本机同 ID|另一 Host 同 ID/)
+    assert.doesNotMatch(textOf(resultOnly), /无法打开此会话|本机同 ID|另一 Host 同 ID/)
+    assert.equal(findNodes(resultOnly, node => node.props.role === 'link').length, 0)
+    findNodes(available, node => node.props.role === 'link')[0].props.onClick()
+    assert.deepEqual(h.opened, [target])
+    sessions[target] = { title: '恢复访问' }
+    findNodes(render(), node => node.props.role === 'link')[0].props.onClick()
+    assert.deepEqual(h.opened, [target, target])
     const virtualInput = `zr~ffffffff~${raw}`
     const invalid = render({ isError: true, args: { complete: () => true, text: () => virtualInput } })
     assert.match(textOf(invalid), /发送消息失败/)
@@ -903,7 +921,15 @@ test('点击或键盘激活旧版发送方链接只打开所属 Zen Host 的精�
     dispatch(h.listeners, 'click', senderEvent(link))
     assert.deepEqual(h.opened, [targetId, targetId])
     assert.equal(link.getAttribute('role'), null)
-    assert.match(link.textContent, /无法打开此会话/)
+    assert.equal(link.getAttribute('tabindex'), null)
+    assert.match(link.textContent, /实际发送方/)
+    assert.doesNotMatch(link.textContent, /无法打开此会话/)
+    dispatch(h.listeners, 'keydown', keydown)
+    assert.deepEqual(h.opened, [targetId, targetId])
+    options.ids.push(targetId)
+    h.sessionSubscribers[0]()
+    assert.equal(link.getAttribute('role'), 'link')
+    assert.equal(link.getAttribute('tabindex'), '0')
   } finally {
     await h.restore()
   }
