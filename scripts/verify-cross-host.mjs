@@ -3,10 +3,14 @@
  * Two isolated DSH Web Hosts, a private Zen gateway, and a synthetic OpenAI model.
  * Build Zen and its gateway first, then run:
  *   DSH_INSTALL_ROOT=/path/to/release DSH_CORE_ROOT=/path/to/core \
+ *   DSH_AGENT_MESSAGE_UI_ROOT=/path/to/dsh-agent-message-ui \
  *   DSH_ZEN_ROOT=/path/to/zen-worktree DSH_CHROMIUM=/path/to/chromium \
  *     node scripts/verify-cross-host.mjs
  * DSH_INSTALL_ROOT contains node_modules/@deepseek-ai/dsh. DSH_CORE_ROOT supplies
  * Playwright from apps/web. The browser's default Chromium also works.
+ * DSH_AGENT_MESSAGE_UI_ROOT points to the standalone dsh-agent-message-ui
+ * package root staged beside this fork by the browser fixture; this fork does
+ * not depend on the display package at runtime.
  * Set DSH_SSH_PEER to run Host A on an SSH peer with the same Node path.
  * DSH_SSH_INSTALL_ROOT overrides Core for Host A, and DSH_SSH_ZEN_DEPS can
  * name a Zen checkout on the SSH peer that already supplies web-push.
@@ -16,7 +20,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { Socket } from 'node:dgram'
 import { once } from 'node:events'
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
@@ -30,6 +34,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const pluginRoot = fileURLToPath(new URL('../', import.meta.url))
+const uiRoot = process.env.DSH_AGENT_MESSAGE_UI_ROOT ? resolve(process.env.DSH_AGENT_MESSAGE_UI_ROOT) : undefined
 const profileName = 'cross-host-check'
 const provider = 'cross-host-acceptance'
 const model = 'cross-host-synthetic'
@@ -45,6 +50,8 @@ const wakeText = 'Cross-host fixture: resume an offline session in a different w
 const coldReceiptId = 'fixture-cold-receipt-probe'
 const senderTitle = 'FixtureAlphaSource'
 const localTitle = 'Cold fixture Session'
+const warmText = 'Cross-host fixture: seed the sender Session.'
+const warmDone = 'CROSS_HOST_SENDER_READY'
 const mentionPrompt = 'Cross-host fixture: only a peer address should reach the model.'
 const mentionDone = 'CROSS_HOST_MENTION_OBSERVED'
 const finishA = 'CROSS_HOST_A_DONE'
@@ -122,7 +129,7 @@ function modelEndpoint(state, failures) {
   const calls = new Set()
   async function choose(body) {
     const user = body.messages.findLast(message => message.role === 'user'
-      && ([startText, createText, replyText, wakeText, mentionPrompt].some(marker => textOf(message).endsWith(marker))
+      && ([startText, createText, replyText, wakeText, warmText, mentionPrompt].some(marker => textOf(message).endsWith(marker))
         || textOf(message).includes('[DSH session target:')))
     const text = textOf(user)
     const explicitRequest = testExplicitModel && (text.endsWith(`\n\n${createText}`) || text.includes('[DSH session target:'))
@@ -193,6 +200,7 @@ function modelEndpoint(state, failures) {
       return { content: finishA }
     }
     if (text.endsWith(`\n\n${wakeText}`)) return { content: 'CROSS_HOST_RESUMED' }
+    if (text === warmText || text.endsWith(`\n\n${warmText}`)) return { content: warmDone }
     if (text.endsWith(`\n\n${createText}`)) {
       const { senderSessionId } = relayHeader(user, createText)
       assert.equal(senderSessionId, `zr~${state.A.nodeId}~${state.A.sessionId}`)
@@ -431,14 +439,20 @@ async function prepareProfile(root, label, installRoot, zenRoot, modelOrigin, pe
   const cliPackage = JSON.parse(await readFile(cliManifest, 'utf8'))
   assert.equal(cliPackage.name, '@deepseek-ai/dsh')
   await Promise.all([workspace, coldWorkspace, modules].map(path => mkdir(path, { recursive: true })))
-  const srcs = [pluginRoot, zenRoot]
+  assert.ok(uiRoot, 'set DSH_AGENT_MESSAGE_UI_ROOT to the dsh-agent-message-ui package root')
+  const srcs = [pluginRoot, uiRoot, zenRoot]
   const dependencies = {}
   for (const src of srcs) {
     const pkg = JSON.parse(await readFile(join(src, 'package.json'), 'utf8'))
+    if (src === uiRoot) {
+      assert.equal(pkg.name, 'dsh-agent-message-ui', 'DSH_AGENT_MESSAGE_UI_ROOT must point to the dsh-agent-message-ui package root')
+    }
     const target = join(modules, pkg.name)
     await mkdir(target)
     dependencies[pkg.name] = pkg.version
-    for (const file of ['package.json', 'cordis.patch.yml', 'lib', ...(src === zenRoot ? ['lan-gate.mjs', 'dsh-push.mjs', 'pwa', 'assets'] : [])]) {
+    for (const file of ['package.json', 'cordis.patch.yml', 'lib',
+      ...(src === uiRoot ? ['locale', 'icon.svg'] : []),
+      ...(src === zenRoot ? ['lan-gate.mjs', 'dsh-push.mjs', 'pwa', 'assets'] : [])]) {
       await cp(join(src, file), join(target, file), { recursive: true })
     }
     for (const name of Object.keys(pkg.dependencies ?? {})) {
@@ -703,6 +717,39 @@ async function shareFixtureSession({ page, url }, sessionId) {
   assert.equal((await response.json()).ok, true)
 }
 
+async function promptFixtureSession({ page, url }, sessionId, text) {
+  const response = await page.request.post(new URL('/api/session/prompt', url).href, {
+    headers: { origin: url.origin, 'content-type': 'application/json' },
+    data: {
+      type: 'client-request', rpcId: `fixture-warm-${randomUUID()}`, method: 'session/prompt',
+      payload: { args: { request: {
+        requestId: `fixture-warm-prompt-${randomUUID()}`,
+        sessionId,
+        mode: 'queue',
+        content: [{ type: 'text', text }],
+      } } },
+    },
+  })
+  assert.equal(response.ok(), true, `fixture prompt HTTP ${response.status()}`)
+  const body = await response.json()
+  assert.equal(body.result?.ok, true, `fixture prompt failed: ${body.result?.error?.code} ${body.result?.error?.message}`)
+  assert.equal(body.result.value?.accepted, true)
+}
+
+async function fixtureSessionList({ page, url }) {
+  const response = await page.request.post(new URL('/api/session/list', url).href, {
+    headers: { origin: url.origin, 'content-type': 'application/json' },
+    data: {
+      type: 'client-request', rpcId: `fixture-list-${randomUUID()}`, method: 'session/list',
+      payload: { args: { _request: {} } },
+    },
+  })
+  assert.equal(response.ok(), true, `fixture session list HTTP ${response.status()}`)
+  const body = await response.json()
+  assert.equal(body.result?.ok, true, `fixture session list failed: ${body.result?.error?.code} ${body.result?.error?.message}`)
+  return body.result.value.items
+}
+
 async function checkPlainSessionTarget(editor, rawTarget) {
   const address = `[DSH session target: ${rawTarget}]`
   await waitFor(`plain Session target ${address}`, async () => {
@@ -752,13 +799,14 @@ async function checkZenDraftComposer(page, state) {
 
 async function main() {
   if (process.argv.includes('--help')) {
-    console.log('Usage: DSH_INSTALL_ROOT=... DSH_CORE_ROOT=... DSH_ZEN_ROOT=... [DSH_CHROMIUM=...] [DSH_SSH_PEER=...] node scripts/verify-cross-host.mjs [--zen-composer | --composers]')
+    console.log('Usage: DSH_AGENT_MESSAGE_UI_ROOT=... DSH_INSTALL_ROOT=... DSH_CORE_ROOT=... DSH_ZEN_ROOT=... [DSH_CHROMIUM=...] [DSH_SSH_PEER=...] node scripts/verify-cross-host.mjs [--zen-composer | --composers]')
     return
   }
   const [composerTest, ...extra] = process.argv.slice(2)
   assert.ok(extra.length === 0 && [undefined, '--zen-composer', '--composers'].includes(composerTest), 'unexpected argument; see --help')
   assert.ok(process.env.DSH_ZEN_ROOT, 'set DSH_ZEN_ROOT to the built Zen worktree')
   assert.ok(process.env.DSH_CORE_ROOT, 'set DSH_CORE_ROOT for Playwright')
+  assert.ok(uiRoot, 'set DSH_AGENT_MESSAGE_UI_ROOT to the dsh-agent-message-ui package root')
   const installRoot = resolve(process.env.DSH_INSTALL_ROOT ?? (process.env.DSH_INSTALL_DIR
     ? join(process.env.DSH_INSTALL_DIR, '../../..') : join(homedir(), '.local/share/dsh/dotfile/current')))
   const sshInstallRoot = resolve(process.env.DSH_SSH_INSTALL_ROOT ?? installRoot)
@@ -847,6 +895,18 @@ async function main() {
     const { sessionId } = await waitFor('A sender creation', () => hosts[0].readJson('sender.json'))
     const originalB = await hosts[1].readLogs()
     state.A.sessionId = sessionId
+    // Core hides blank Sessions from the sidebar. Send the first real prompt
+    // through the Host so the sender Session is listed before opening it.
+    await promptFixtureSession(A, sessionId, warmText)
+    await waitFor('A sender Session finishes the fixture prompt', async () => {
+      const events = (await hosts[0].readLogs()).get(sessionId) ?? []
+      return events.some(event => event.type === 'assistant/message' && textOf(event.data?.message).includes(warmDone))
+    })
+    const senderRow = await waitFor('A sender Session becomes visible', async () => {
+      const row = (await fixtureSessionList(A)).find(item => item.sessionId === sessionId)
+      return row?.blank === false && row.running === false ? row : undefined
+    })
+    assert.equal(senderRow.blank, false)
     await openSession(A.page, state.A.workspaceId, sessionId)
     const composer = A.page.locator('[data-composer-input][contenteditable="true"]').first()
     const promptResult = A.page.waitForResponse('**/api/session/prompt')
@@ -935,7 +995,11 @@ async function main() {
     for (const card of [receivedOnB, sentOnB]) {
       const link = card.getByRole('link').filter({ hasText: senderTitle })
       await link.waitFor()
-      assert.match(await card.locator('.agent-msg-host').getAttribute('aria-label'), /Fixture-A/)
+      const hostLabel = await waitFor('the card shows the verified source Host', async () => {
+        const label = await card.locator('.agent-msg-host').getAttribute('aria-label')
+        return label && /Fixture-A/.test(label) ? label : undefined
+      })
+      assert.match(hostLabel, /Fixture-A/)
       await link.click()
       await B.page.locator(`[data-conversation-session="${remoteA}"]`).waitFor()
       await openSession(B.page, state.B.workspaceId, state.created.sessionId)

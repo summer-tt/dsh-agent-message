@@ -3,6 +3,7 @@
  * Native image relay acceptance against an installed DSH Web build.
  *
  *   DSH_INSTALL_ROOT=/path/to/release DSH_CORE_ROOT=/path/to/core \
+ *   DSH_AGENT_MESSAGE_UI_ROOT=/path/to/dsh-agent-message-ui \
  *     node scripts/verify-image-relay.mjs [--text-only | --history-pressure]
  *
  * DSH_INSTALL_ROOT contains node_modules/@deepseek-ai/dsh. DSH_SOURCE_ROOT
@@ -10,13 +11,16 @@
  * DSH_CORE_ROOT
  * supplies Playwright from apps/web. DSH_CHROMIUM may name a compatible
  * Chromium executable if Playwright's default browser is unavailable.
+ * DSH_AGENT_MESSAGE_UI_ROOT points to the standalone dsh-agent-message-ui
+ * package root staged beside this fork by the browser fixture; this fork does
+ * not depend on the display package at runtime.
  * --text-only exercises the isolated runner and text relay baseline.
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
@@ -25,6 +29,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 
 const pluginRoot = fileURLToPath(new URL('../', import.meta.url))
+const uiRoot = process.env.DSH_AGENT_MESSAGE_UI_ROOT ? resolve(process.env.DSH_AGENT_MESSAGE_UI_ROOT) : undefined
 const installRoot = resolve(process.env.DSH_INSTALL_ROOT ?? join(homedir(), '.local/share/dsh/dotfile/releases/v0.2.2-fix-391693996bbe'))
 const coreRoot = resolve(process.env.DSH_CORE_ROOT ?? process.env.DSH_SOURCE_ROOT ?? join(pluginRoot, '../../../deepseek-harness'))
 const timeout = 20_000
@@ -115,13 +120,26 @@ function startModelEndpoint({ destination, requests, failures }) {
   })
 }
 
+async function stagePluginPackage(sourceRoot, modules) {
+  const pkg = JSON.parse(await readFile(join(sourceRoot, 'package.json'), 'utf8'))
+  assert.equal(typeof pkg.name, 'string', `${sourceRoot} must declare a package name`)
+  const target = join(modules, pkg.name)
+  await mkdir(target, { recursive: true })
+  for (const entry of ['package.json', 'cordis.patch.yml', 'lib', 'locale', 'icon.svg']) {
+    await cp(join(sourceRoot, entry), join(target, entry), { recursive: true }).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+    })
+  }
+  return pkg
+}
+
 async function prepareProfile(root, modelPort, historyPressure) {
   const home = join(root, 'home')
   const dshHome = join(home, '.dsh')
   const sessions = join(dshHome, 'sessions')
   const profile = join(dshHome, 'profiles', 'relay-check')
   const workspace = join(root, 'workspace')
-  const stagedPlugin = join(profile, 'node_modules', 'dsh-agent-message')
+  const modules = join(profile, 'node_modules')
   const releaseRequire = createRequire(join(installRoot, 'package.json'))
   const cliManifest = process.env.DSH_SOURCE_ROOT
     ? join(resolve(process.env.DSH_SOURCE_ROOT), 'apps/cli/package.json')
@@ -129,23 +147,28 @@ async function prepareProfile(root, modelPort, historyPressure) {
   const cliPackage = JSON.parse(await readFile(cliManifest, 'utf8'))
   assert.equal(cliPackage.name, '@deepseek-ai/dsh')
   const cli = join(dirname(cliManifest), cliPackage.bin.dsh)
-  await Promise.all([mkdir(workspace), mkdir(join(stagedPlugin, 'lib'), { recursive: true })])
-  // Stage the plugin under the isolated profile so the installed Core resolves
-  // its peers. Do not use the worktree's older dev-dependency copies.
-  const files = ['package.json', 'cordis.patch.yml', ...(await readdir(join(pluginRoot, 'lib')))
-    .filter(name => name.endsWith('.js')).map(name => join('lib', name))]
-  await Promise.all(files.map(file => copyFile(join(pluginRoot, file), join(stagedPlugin, file))))
+  await Promise.all([mkdir(workspace), mkdir(modules, { recursive: true })])
+  // Stage this fork and the standalone display plugin under the isolated
+  // profile so the installed Core resolves their peers. Do not use the
+  // worktree's older dev-dependency copies.
+  const pluginPackage = await stagePluginPackage(pluginRoot, modules)
+  assert.ok(uiRoot, 'set DSH_AGENT_MESSAGE_UI_ROOT to the dsh-agent-message-ui package root')
+  const uiPackage = await stagePluginPackage(uiRoot, modules)
+  assert.equal(uiPackage.name, 'dsh-agent-message-ui', 'DSH_AGENT_MESSAGE_UI_ROOT must point to the dsh-agent-message-ui package root')
   const coreModules = process.env.DSH_SOURCE_ROOT ? join(dirname(cliManifest), 'node_modules') : join(installRoot, 'node_modules')
-  const pluginPackage = JSON.parse(await readFile(join(stagedPlugin, 'package.json'), 'utf8'))
-  const packageScope = join(profile, 'node_modules', '@deepseek-ai')
-  await mkdir(packageScope)
-  for (const name of Object.keys(pluginPackage.peerDependencies)) {
-    await symlink(join(coreModules, name), join(profile, 'node_modules', name), 'junction')
+  const packageScope = join(modules, '@deepseek-ai')
+  await mkdir(packageScope, { recursive: true })
+  const peers = new Set([
+    ...Object.keys(pluginPackage.peerDependencies ?? {}),
+    ...Object.keys(uiPackage.peerDependencies ?? {}),
+  ])
+  for (const name of peers) {
+    await symlink(join(coreModules, name), join(modules, name), 'junction')
   }
   await writeFile(join(profile, 'package.json'), JSON.stringify({
     name: 'relay-check', private: true,
-    dependencies: { 'dsh-agent-message': pluginPackage.version },
-    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', 'dsh-agent-message'] } },
+    dependencies: { [pluginPackage.name]: pluginPackage.version, [uiPackage.name]: uiPackage.version },
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', pluginPackage.name, uiPackage.name] } },
   }))
   // JSON is a YAML subset. All endpoints and session paths are private to this run.
   const modelOrigin = `http://127.0.0.1:${modelPort}`
@@ -415,10 +438,11 @@ async function checkCard(page, card, text, files, reads, scope, { cold = false, 
 async function main() {
   const args = process.argv.slice(2)
   if (args.includes('--help')) {
-    console.log('Usage: node scripts/verify-image-relay.mjs [--text-only | --history-pressure]\nSet DSH_INSTALL_ROOT or DSH_SOURCE_ROOT for Core, DSH_CORE_ROOT for Playwright, and DSH_CHROMIUM for the browser.')
+    console.log('Usage: node scripts/verify-image-relay.mjs [--text-only | --history-pressure]\nSet DSH_AGENT_MESSAGE_UI_ROOT for the display plugin, DSH_INSTALL_ROOT or DSH_SOURCE_ROOT for Core, DSH_CORE_ROOT for Playwright, and DSH_CHROMIUM for the browser.')
     return
   }
   assert.ok(args.length === 0 || (args.length === 1 && ['--text-only', '--history-pressure'].includes(args[0])), 'unexpected command arguments')
+  assert.ok(uiRoot, 'set DSH_AGENT_MESSAGE_UI_ROOT to the dsh-agent-message-ui package root')
   const textOnly = args.includes('--text-only')
   const historyPressure = args.includes('--history-pressure')
   const { chromium } = createRequire(join(coreRoot, 'apps/web/package.json'))('playwright')

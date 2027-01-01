@@ -18,6 +18,8 @@
 
 典型场景：编排者 Agent 给开发 Agent 派活、两个 Agent 协作接力、主会话给测试会话发指令、监督者 Agent 盯梢多个 worker。
 
+从 `1.6.6+7.3` 起，消息卡片、输入框队列展示和工具时间线迁移到独立插件 [`dsh-agent-message-ui`](https://github.com/summer-tt/dsh-agent-message-ui)。本包保留 Host 工具、来源校验、投递、回执、附件、通信协议和插件配置页面；只安装本包时，消息由 Harness 默认行展示。
+
 ## 原生发信工具和插件的适用范围
 
 Harness 0.3 Web 默认关闭 `session_send_message`。启用后，该工具可向同一 Host 的普通会话发送文本并返回消息 ID。插件保留自己的投递方式、图片选择、跨 Host 创建与文本投递、重启后回执查询。两者可以同时使用。收件卡片会将原生独立会话与子代理分开显示，`check_delivery` 只确认本插件投递的消息。
@@ -31,11 +33,13 @@ Harness 0.3 Web 默认关闭 `session_send_message`。启用后，该工具可�
 | `list_agent_message_images` | 列出当前会话自有的已提交用户图片，提供本轮序号和精确消息 ID，支持查询历史 |
 | `check_delivery` | 按需查询本会话发出的消息回执（pending/claimed/discarded/unknown）；发送成功时先返回 accepted，接纳前失败由工具错误表示；指定消息 ID 时支持重启后恢复查询 |
 | Harness 原生会话引用 | 使用引用中的稳定 Session ID 直接寻址。Core 根据引用模式决定是否附带历史快照。引用本身不会发送消息或唤醒目标 |
-| 对话中的收发记录 | 配套的 Harness 版本会在时间线上独立显示收件和 `send_agent_message` 发件记录。点击带箭头的会话名可打开会话，展开卡片可查看全文、复制消息 ID 或查看失败原因 |
-| 排队消息来源 | 在支持队列扩展的 Harness 上，输入框上方显示来源 Host 图标、会话名和正文。悬停查看主机名，点击查看来源详情和全文。折叠时显示首个来源和来源会话总数。编辑时仅修改正文。旧版 Harness 保留原生队列。 |
+| 对话中的收发记录 | 安装 `dsh-agent-message-ui` 后，配套的 Harness 版本会在时间线上独立显示收件和 `send_agent_message` 发件记录。点击带箭头的会话名可打开会话，展开卡片可查看全文、复制消息 ID 或查看失败原因 |
+| 排队消息来源 | 安装 `dsh-agent-message-ui` 后，在支持队列扩展的 Harness 上，输入框上方显示来源 Host 图标、会话名和正文。悬停查看主机名，点击查看来源详情和全文。折叠时显示首个来源和来源会话总数。编辑时仅修改正文。未安装或停用该展示插件时保留 Harness 默认队列。 |
 | 投递卡片设置 | 在插件页打开 dsh-agent-message 详情，选择是否在“投递详情”中显示投递模式和目标运行状态。关闭后仍可查看、复制已有的 `messageId`。设置通过 `plugins.bundle.config` 写入 Harness settings，Host 使用 `Config` 的 `.volatile()` 字段 |
 
 ### 在会话中查看收发记录
+
+以下卡片与队列展示由 `dsh-agent-message-ui` 提供，Host 只生产消息、来源和回执数据。
 
 气泡和“来自”标明发送方，纸飞机和“发往”标明收件方。把指针移到主机图标上或用键盘聚焦图标可以查看主机名，点击可固定提示，按 Escape 关闭。支持主机外观的 Zen Remote 会提供图标和配色。图标平时为灰色，悬停、键盘聚焦或展开卡片时显示主题对应的颜色。旧版 Zen 或缺少外观信息时使用通用图标与可用的主机名或 ID。
 
@@ -45,7 +49,7 @@ Harness 0.3 Web 默认关闭 `session_send_message`。启用后，该工具可�
 
 `send_agent_message` 等待回执时，“发送中”文字会扫光。启用减少动态效果或强制颜色时显示静态文字。“收件箱已接收”只确认入箱，阅读和处理进度仍需另行确认。点击复制图标可直接复制消息 ID，也可打开“投递详情”手动选择 ID。代码图标可打开原始工具调用。失败或中断时展开卡片可查看原因。
 
-独立的收发记录依赖 Harness 的 relay 槽和对应工具的独立时间线位置。较旧的 Harness 会沿用原有收件展示或工具折叠组。当前会话树中可访问的子 Agent 名称会打开原生侧栏会话，根 Agent 名称可回到主会话。子 Agent 结束后，只要历史仍可读，就可以从卡片打开。确实无法访问时，卡片只显示名称。原生发件回执显示记录中已有的数据。
+独立的收发记录依赖 Harness 的 relay 槽和对应工具的独立时间线位置。未安装或停用 `dsh-agent-message-ui` 时，沿用 Harness 原有收件展示或工具折叠组。当前会话树中可访问的子 Agent 名称会打开原生侧栏会话，根 Agent 名称可回到主会话。子 Agent 结束后，只要历史仍可读，就可以从卡片打开。确实无法访问时，卡片只显示名称。原生发件回执显示记录中已有的数据。
 
 ### 投递模式（`send_agent_message` 的 `mode` 参数）
 
@@ -74,6 +78,12 @@ dsh plugin --profile web add dsh-agent-message
 dsh plugin --profile web add github:summer-tt/dsh-agent-message
 ```
 
+消息卡片和队列展示需要配套的独立展示插件：
+
+```sh
+dsh plugin --profile web add github:summer-tt/dsh-agent-message-ui
+```
+
 ### 方式三：直接发给你的 Agent
 
 打开任意一个 DSH 会话，把下面这句话发给它：
@@ -84,7 +94,7 @@ dsh plugin --profile web add github:summer-tt/dsh-agent-message
 
 ### 装完自动发生了什么
 
-插件自带 `cordis.patch.yml`（由 `package.json` 的 `dsh.bundle.patch` 指向），安装后自动把自己挂进宿主组合——所以你**不需要**手动改 preset、改 `cordis.patch.yml`。独立会话可使用 `list_peer_agents`、`send_agent_message`、`list_agent_message_images` 和 `check_delivery`。
+插件自带 `cordis.patch.yml`（由 `package.json` 的 `dsh.bundle.patch` 指向），安装后自动把自己挂进宿主组合——所以你**不需要**手动改 preset、改 `cordis.patch.yml`。独立会话可使用 `list_peer_agents`、`send_agent_message`、`list_agent_message_images` 和 `check_delivery`。安装 `dsh-agent-message-ui` 后，收发卡片、队列来源和工具时间线由它接管渲染，插件配置页面仍在本包。
 
 ## 使用
 
@@ -145,7 +155,7 @@ Harness 原生 `ui-reference` 和 `session-reference` 负责会话选择、稳�
 dsh-agent-message/
 ├── lib/
 │   ├── index.js        # host 半区：list_peer_agents / send_agent_message / check_delivery
-│   └── client.js       # client 半区：relay 显示、发送方导航、插件页配置表单
+│   └── client.js       # client 半区：插件页配置表单（消息展示由 dsh-agent-message-ui 提供）
 ├── cordis.patch.yml    # 自注册补丁（dsh.bundle.patch 指向它）
 ├── package.json        # DSH 插件清单（dsh.bundle / dsh.client）
 ├── docs/               # 现役/候选架构与 README 示例截图
@@ -156,7 +166,7 @@ dsh-agent-message/
 
 ## 开发验证
 
-修改摘要模块后，运行 `pnpm build:client` 更新浏览器入口内的摘要代码。`pnpm test` 会校验两者一致。
+消息展示与预览生成流程已迁移到独立的 `dsh-agent-message-ui` 仓库；本仓库的 `pnpm test` 覆盖 Host、协议、配置页和客户端分离边界。
 
 ```sh
 pnpm test
@@ -165,8 +175,8 @@ node scripts/verify-0.2.mjs          # 真机：临时 profile 安装 + --dump-c
 node scripts/verify-0.2.mjs --with-headless   # 追加一次真实会话，验证工具注册可用
 node scripts/verify-0.2-web.mjs      # 真机：临时 Web profile 启动 + Client 资源校验
 pnpm run test:web-smoke
-DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs
-DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs --history-pressure
+DSH_AGENT_MESSAGE_UI_ROOT=/path/to/dsh-agent-message-ui DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs
+DSH_AGENT_MESSAGE_UI_ROOT=/path/to/dsh-agent-message-ui DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs --history-pressure
 pnpm peers check
 ```
 
@@ -174,7 +184,7 @@ pnpm peers check
 
 将 `DSH_ZEN_ROOT` 设为已构建的 Zen Remote 仓库根目录，再运行 `pnpm run test:harness`，可以用真实签名握手验证跨 Host 离线投递、去重和回执。测试分别覆盖无授权配置和保留旧 `crossHostGrants` 的 profile。
 
-`pnpm test` 覆盖 Host/Client 合同与源码边界。两个 `verify-0.2` 脚本都使用本机捆绑的 `dsh` CLI 和临时 profile（`dsh-msg-*`），可以通过 `DSH_HOME` 指定独立的测试目录。`--with-headless` 会消耗一次模型调用。`test:web-smoke` 需要本机 `dsh` 已在 PATH 且配置 Web Profile。`verify-image-relay.mjs` 需要已构建且含图片预检接口的 Core，以及 Playwright Chromium。它使用临时 profile、无业务内容的测试图片和仅监听回环地址的测试模型。历史压力用例还验证 Core 的卸载事件和模型收到的占位文字。真实交互验收记录见 [`docs/architecture-v2.md`](./docs/architecture-v2.md#14-验证记录)。
+`pnpm test` 覆盖 Host/Client 合同与源码边界。两个 `verify-0.2` 脚本都使用本机捆绑的 `dsh` CLI 和临时 profile（`dsh-msg-*`），可以通过 `DSH_HOME` 指定独立的测试目录。`--with-headless` 会消耗一次模型调用。`test:web-smoke` 需要本机 `dsh` 已在 PATH 且配置 Web Profile。`verify-image-relay.mjs` 与 `verify-cross-host.mjs` 需要展示卡片，运行前用 `DSH_AGENT_MESSAGE_UI_ROOT` 指向独立的 `dsh-agent-message-ui` 工作树。`verify-image-relay.mjs` 需要已构建且含图片预检接口的 Core，以及 Playwright Chromium。它使用临时 profile、无业务内容的测试图片和仅监听回环地址的测试模型。历史压力用例还验证 Core 的卸载事件和模型收到的占位文字。真实交互验收记录见 [`docs/architecture-v2.md`](./docs/architecture-v2.md#14-验证记录)。
 
 ## 跨 Host 创建和投递
 

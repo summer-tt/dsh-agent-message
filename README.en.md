@@ -18,6 +18,8 @@ In DeepSeek Harness, a single process hosts multiple Agent sessions at once. Thi
 
 Typical scenarios: an orchestrator Agent dispatching work to a developer Agent, two Agents collaborating in a relay, a main session sending instructions to a test session, or a supervisor Agent watching over several workers.
 
+Starting with `1.6.6+7.3`, message cards, composer queue display, and tool timeline rendering moved to the standalone [`dsh-agent-message-ui`](https://github.com/summer-tt/dsh-agent-message-ui) plugin. This package keeps the Host tools, source validation, delivery, receipts, attachments, communication protocol, and plugin configuration page. With only this package installed, messages appear in Harness default rows.
+
 ## Native session messaging and this plugin
 
 Harness 0.3 Web disables `session_send_message` by default. When enabled, it sends text to an ordinary session on the same Host and returns a message ID. The plugin provides delivery modes, image selection, cross-Host creation and text delivery, and receipt lookup after restart. Both tools can coexist. Incoming cards distinguish native peer sessions from subagents. `check_delivery` recognizes only messages delivered by this plugin.
@@ -31,11 +33,13 @@ Harness 0.3 Web disables `session_send_message` by default. When enabled, it sen
 | `list_agent_message_images` | Find submitted user images owned by the current session by turn position or exact message ID, including older messages |
 | `check_delivery` | Query receipts for messages sent by this session (pending/claimed/discarded/unknown). A successful send first returns accepted. A failure before acceptance is a tool error. Explicit message ids remain queryable after restart |
 | Native Harness session reference | Use the stable Session ID directly. Core determines whether the reference includes a history snapshot. A reference alone never sends a message or wakes the target |
-| Message history in chat | On compatible Harness builds, incoming rows identify the sender while collapsed and outgoing `send_agent_message` rows stay visible in the timeline when tool groups are collapsed. Select a session name to open it or expand a row to read the message, copy its receipt ID, or see the failure reason |
-| Queued messages | On Harness builds with queue extensions, the composer shows the source Host icon, session title and message preview. Hover for the Host name or select the preview for details and the full message. The collapsed queue shows the first sender and the number of distinct sending sessions. Edits affect only the body. Older builds keep the native queue. |
+| Message history in chat | With `dsh-agent-message-ui` installed, compatible Harness builds show incoming rows that identify the sender while collapsed and outgoing `send_agent_message` rows that stay visible in the timeline when tool groups are collapsed. Select a session name to open it or expand a row to read the message, copy its receipt ID, or see the failure reason |
+| Queued messages | With `dsh-agent-message-ui` installed, Harness builds with queue extensions show the source Host icon, session title and message preview above the composer. Hover for the Host name or select the preview for details and the full message. The collapsed queue shows the first sender and the number of distinct sending sessions. Edits affect only the body. Without the display plugin, the native queue remains. |
 | Delivery card settings | On the plugin details page, choose whether Delivery details includes the mode and target runtime state. Any recorded `messageId` remains available for copying. The `plugins.bundle.config` slot writes the Host's `.volatile()` config field to Harness settings |
 
 ### Read message history in chat
+
+The cards and queue display below are provided by `dsh-agent-message-ui`; the Host only produces messages, provenance, and receipts.
 
 A speech bubble and “From” identify the sender. A paper plane and “To” identify the recipient. Hover over the Host icon or focus it with the keyboard to see the Host name. Click to pin the hint and press Escape to dismiss it. The icon uses Zen Remote's configured shape and switches from gray to the Host's theme color on hover, keyboard focus or expansion. Older Zen versions and unknown Hosts use a generic icon with the available Host name or ID.
 
@@ -45,7 +49,7 @@ The Client extracts the first informative sentence locally and shows it alongsid
 
 While `send_agent_message` waits for a receipt, a highlight sweeps across “Sending”. Reduced motion and forced colors keep the text static. “Accepted by inbox” confirms admission only. Use the copy icon to copy the message ID directly, or select the ID under Delivery details. The code icon opens the original tool call. Expand failed or interrupted sends to see the reason.
 
-Standalone message rows require the Harness relay slots and standalone placement for the relevant tool. Older Harness builds may retain their existing incoming row or tool group. An accessible subagent name opens its conversation in the native sidebar. The root agent name returns to the main conversation. A finished subagent remains accessible while its history is readable. Unavailable agents appear as plain names. Native send receipts show the data available in the record.
+Standalone message rows require the Harness relay slots and standalone placement for the relevant tool. Without `dsh-agent-message-ui`, the existing incoming row or tool group remains. An accessible subagent name opens its conversation in the native sidebar. The root agent name returns to the main conversation. A finished subagent remains accessible while its history is readable. Unavailable agents appear as plain names. Native send receipts show the data available in the record.
 
 ### Delivery modes (the `mode` parameter of `send_agent_message`)
 
@@ -73,6 +77,12 @@ This fork requires Node.js `^24.22.3 || >=26.13.1` and Harness `>=0.3.0-rc.1 <0.
 dsh plugin --profile web add github:summer-tt/dsh-agent-message
 ```
 
+The message cards and queue display require the companion UI plugin:
+
+```sh
+dsh plugin --profile web add github:summer-tt/dsh-agent-message-ui
+```
+
 ### Option 3: Just tell your Agent
 
 Open any DSH session and send it this message:
@@ -83,7 +93,7 @@ Follow the plugin manager’s instructions to restart the Web profile after inst
 
 ### What happens automatically after install
 
-The plugin ships a `cordis.patch.yml` (pointed to by `dsh.bundle.patch` in `package.json`) that mounts itself into the host composition on install — so you do **not** need to manually edit presets or `cordis.patch.yml`. Independent sessions can use `list_peer_agents`, `send_agent_message`, `list_agent_message_images`, and `check_delivery`.
+The plugin ships a `cordis.patch.yml` (pointed to by `dsh.bundle.patch` in `package.json`) that mounts itself into the host composition on install — so you do **not** need to manually edit presets or `cordis.patch.yml`. Independent sessions can use `list_peer_agents`, `send_agent_message`, `list_agent_message_images`, and `check_delivery`. With `dsh-agent-message-ui` installed, it owns the message cards, queue sources, and tool timeline rendering; the plugin configuration page stays in this package.
 
 ## Usage
 
@@ -144,7 +154,7 @@ See [`docs/architecture-v2.md`](./docs/architecture-v2.md) for the current archi
 dsh-agent-message/
 ├── lib/
 │   ├── index.js        # host half: list_peer_agents / send_agent_message / check_delivery
-│   └── client.js       # client half: relay display, sender navigation, plugin-page config form
+│   └── client.js       # client half: plugin-page config form (display lives in dsh-agent-message-ui)
 ├── cordis.patch.yml    # self-registration patch (pointed to by dsh.bundle.patch)
 ├── package.json        # DSH plugin manifest (dsh.bundle / dsh.client)
 ├── docs/               # active/proposed architecture and README example screenshot
@@ -155,7 +165,7 @@ dsh-agent-message/
 
 ## Development validation
 
-After editing the preview module, run `pnpm build:client` to update the preview code in the browser entry. `pnpm test` checks that both copies match.
+The display and preview generation flow moved to the standalone `dsh-agent-message-ui` repository; `pnpm test` here covers the Host, protocol, configuration page, and client separation boundaries.
 
 ```sh
 pnpm test
@@ -164,8 +174,8 @@ node scripts/verify-0.2.mjs          # real host: temp-profile install + --dump-
 node scripts/verify-0.2.mjs --with-headless   # additionally runs one real session to prove the tools are registered
 node scripts/verify-0.2-web.mjs      # real host: boot a temp Web profile and verify the client asset
 pnpm run test:web-smoke
-DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs
-DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs --history-pressure
+DSH_AGENT_MESSAGE_UI_ROOT=/path/to/dsh-agent-message-ui DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs
+DSH_AGENT_MESSAGE_UI_ROOT=/path/to/dsh-agent-message-ui DSH_SOURCE_ROOT=/path/to/built-core node scripts/verify-image-relay.mjs --history-pressure
 pnpm peers check
 ```
 
@@ -173,7 +183,7 @@ pnpm peers check
 
 Set `DSH_ZEN_ROOT` to a built Zen Remote checkout to include signed cross-Host delivery, deduplication and receipt checks in `pnpm run test:harness`. The probe resumes offline sessions both with a fresh profile and with legacy `crossHostGrants` still present.
 
-`pnpm test` covers the Host/Client contracts and source-level boundaries. Both `verify-0.2` scripts use the bundled `dsh` CLI with temporary `dsh-msg-*` profiles. Set `DSH_HOME` to use a separate test directory. `--with-headless` spends one model call. `test:web-smoke` requires `dsh` on PATH and a configured Web Profile. `verify-image-relay.mjs` uses a built Core with image preflight, Playwright Chromium, a temporary profile, synthetic images, and a loopback model endpoint. The history-pressure case also checks the Core offload event and resulting model-side placeholders. See the [architecture validation record](./docs/architecture-v2.md#14-验证记录) for real interaction coverage.
+`pnpm test` covers the Host/Client contracts and source-level boundaries. Both `verify-0.2` scripts use the bundled `dsh` CLI with temporary `dsh-msg-*` profiles. Set `DSH_HOME` to use a separate test directory. `--with-headless` spends one model call. `test:web-smoke` requires `dsh` on PATH and a configured Web Profile. `verify-image-relay.mjs` and `verify-cross-host.mjs` need the display cards; set `DSH_AGENT_MESSAGE_UI_ROOT` to the standalone `dsh-agent-message-ui` worktree before running them. `verify-image-relay.mjs` uses a built Core with image preflight, Playwright Chromium, a temporary profile, synthetic images, and a loopback model endpoint. The history-pressure case also checks the Core offload event and resulting model-side placeholders. See the [architecture validation record](./docs/architecture-v2.md#14-验证记录) for real interaction coverage.
 
 ## Cross-Host access
 

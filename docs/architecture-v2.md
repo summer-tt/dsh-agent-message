@@ -16,7 +16,7 @@
 
 1. Harness 拥有 Session、Agent runtime、Inbox、持久日志、运行状态和可见性；
 2. Plugin Host 只拥有目标校验、消息构造、投递选择和必要的传输诊断；
-3. Harness 负责会话选择和可选的只读快照。Plugin Client 负责 relay 显示、发送方跳转和插件设置。
+3. Harness 负责会话选择和可选的只读快照。本包 Host 只生产消息、来源投影与回执；本包 Client 只保留插件配置页，relay 显示、发送方跳转与队列展示由独立的 `dsh-agent-message-ui` 插件通过公开 Slot 提供。
 4. 引用可以只提供身份，也可以附带快照。两者都不会自动发送消息或唤醒目标。
 5. 消息使用 Harness 原生 `UserMessage` 和原生 `MessageId`，不建立第二套消息系统；
 6. 本地投递省略模式时，运行中的目标用 `steer`，空闲或离线的目标用 `followup`。
@@ -36,7 +36,7 @@
 - 使用 `followup`、`steer` 或 `inject` 投递一条原生消息；
 - 在消息中保留发送方 Session，使接收方能按需回复；
 - 提供可选的传输状态查询；
-- 在 Plugin Client 中显示 relay 消息来源和发送方跳转入口。
+- 通过独立的 `dsh-agent-message-ui` 插件显示 relay 消息来源和发送方跳转入口；本包 Client 保留插件配置页。
 
 ### 2.2 当前不提供
 
@@ -94,14 +94,12 @@ flowchart LR
 
 ### 4.1 Client
 
-Harness 负责会话选择、稳定 ID 和可选的快照。Plugin Client 负责以下交互。
+Harness 负责会话选择、稳定 ID 和可选的快照。客户端渲染分为两部分：
 
-- 将 relay 投影为可见 Agent 消息卡片；
-- 从 typed relay source 解析完整发送方 `SessionId`；
-- 点击或键盘操作消息来源时调用 Harness 导航；
-- 提供投递卡片显示设置；复制 Session ID 由 Harness 原生能力提供，插件不重复实现。
+- `dsh-agent-message-ui`：将 relay 投影为可见 Agent 消息卡片，渲染输入框队列预览、摘要与编辑，以及 `send_agent_message`、`send_message` 的独立时间线卡片；从 typed relay source 解析完整发送方 `SessionId`，点击或键盘操作消息来源时调用 Harness 导航。它只消费现有消息与公开服务，不保存消息或回执，不注册工具或配置页。
+- 本包 Client：只保留 `plugins.bundle.config` 插件配置页（`showTechnicalDetails`），不注册展示 Slot，不扫描或改写页面 DOM。
 
-Plugin Client 不注册 `@` source，不决定发送，不选择投递模式，不制造传输状态，也不改变消息协议。
+展示插件不注册 `@` source，不决定发送，不选择投递模式，不制造传输状态，也不改变消息协议；未安装或停用时，消息与队列回退为 Harness 默认展示。
 
 ### 4.2 当前 Agent A
 
@@ -316,13 +314,13 @@ Relay 本身既不要求回复，也不禁止回复。是否回传只由消息�
 
 ## 11. Client UI 兼容边界
 
-兼容的 Core 通过 `conversation.chat.turn-trigger.relay` 与 `conversation.chat.context.relay` 提供结构化收件数据，通过 `tool.call.toolview` 按工具名分派发件记录。Core 负责时间线顺序和分组。插件根据持久化的 `source.senderSessionId` 或工具目标 Session ID 导航，通过会话列表解析当前显示标题。正文中的模型寻址协议头仅在展示时隐藏。
+兼容的 Core 通过 `conversation.chat.turn-trigger.relay` 与 `conversation.chat.context.relay` 提供结构化收件数据，通过 `conversation.input.queue.preview`、`conversation.input.queue.summary`、`conversation.input.queue.editor` 提供队列扩展，通过 `tool.call.toolview` 按工具名分派发件记录。Core 负责时间线顺序和分组。`dsh-agent-message-ui` 注册这些展示位置（`send_message` 使用较低的 `-10` 优先级），根据持久化的 `source.senderSessionId` 或工具目标 Session ID 导航，通过会话列表解析当前显示标题。正文中的模型寻址协议头仅在展示时隐藏。
 
 原生 `session_send_message` 与子代理 `send_message` 共用 `kind: agent-message` 和 `form: relay`。仅当首个独立文本块与 `Session ${senderSessionId} sent a message: ` 完全匹配时，卡片按独立会话展示并隐藏该前缀。导航使用持久化的发送方 ID，两种原生消息都不产生插件回执。
 
 发件成功的呈现元数据包含 `tool: 'send_agent_message'`。图文或纯图的发件记录还保存按顺序排列的 `imageRefs`，其中只有预览所需的存储引用。展开卡片时，发件从发送方会话加载，收件从接收方会话的原生 `ImageBlock` 加载。两者复用 Web 原生附件画廊及会话授权 loader，工具结果和投递日志不复制图片字节。当历史窗口只加载到结果时，Core 可用工具标记和成功结果的结构识别发件记录。没有调用头或可识别元数据的旧记录沿用通用工具呈现。投递成功只表示目标收件箱已接纳。
 
-旧版 Core 未声明收件 slots 时，插件沿用原生 context 和 turn-trigger 行的 `MutationObserver` 兼容层，在展开后补充可跳转的发送方。观察器只处理新增或移除的局部子树，标题变化只刷新已登记的旧版链接。收发卡片和兼容层均只参与界面呈现。
+Core 0.3 的 Slot 已覆盖收件、队列与工具展示，展示插件移除旧版 `MutationObserver`、`data-context-*` 改写和 document click/keydown 发送方兜底，只在 `apply` 中注册展示 Slot、注入一次卡片样式并维护 tooltip 的输入模态监听；卸载时清理全部样式、监听器与 Slot 注册。普通用户消息、非 `dsh-agent-message` relay 和含 `file` 或未知 part 的消息不被接管。本包 Client 不再注册任何展示位置，只保留配置页；配置页样式限定为 `.agent-msg-config*` 并在卸载时移除。
 
 ## 12. 依赖与降级
 
@@ -330,10 +328,12 @@ Relay 本身既不要求回复，也不禁止回复。是否回传只由消息�
 |---|---|---|
 | Host | `agents`、`tools`、`sessionQuery` | 插件不加载，不自行扫描日志或仿造运行时 |
 | Host（恢复） | `sessionController` | 缺少服务时仅本地投递可使用 `agents.resume()` |
-| Client | `slots`、`sessions`、`uiWorkspace`、`locale` | Client 扩展不加载，Host 工具仍可工作 |
-| Client（可选） | `configForms` | 插件配置区不可用 |
+| 本包 Client | `slots`、`locale` | 配置页不加载，Host 工具仍可工作 |
+| 本包 Client（可选） | `configForms` | 插件配置区不注册，无 DOM 副作用 |
+| 展示插件 Client | `slots`、`sessions`、`uiWorkspace`、`locale` | 展示扩展不加载，Core 默认展示继续工作 |
+| 展示插件 Client（可选） | `uiConversation`、`zenSessionTargets`、`zenHostAppearance`、`sidebarRight`、`sidebarRightTabs` | 经 `ctx.get` 读取，缺失时降级为纯文本、通用图标或不可跳转；不使整行空白 |
 
-Host 端插件配置使用 Cordis `Config` 的 `.volatile()` 字段。Harness settings 更新字段引用，Host 在渲染卡片时通过 `.get()` 读取当前值。Harness `0.2.2-rc.1` 起，第三方插件的 `Config` 不再自动出现在设置页；Plugin Client 通过 `plugins.bundle.config` 槽（key = `dsh-agent-message`）把 `showTechnicalDetails` 配置区直接渲染在插件详情页「详细介绍」与「包含的组件」之间，经 `ctx.inject(["configForms"])` 注入的 `ConfigFormController` 读写同一个 settings namespace，`configForms` 缺失时该入口静默不注册。Client 侧 `uiWorkspace` 只用于把发送方 Session ID 导航到前台；服务缺失时跳转静默降级，不影响投递与回执。
+Host 端插件配置使用 Cordis `Config` 的 `.volatile()` 字段。Harness settings 更新字段引用，Host 在渲染卡片时通过 `.get()` 读取当前值。Harness `0.2.2-rc.1` 起，第三方插件的 `Config` 不再自动出现在设置页；本包 Client 通过 `plugins.bundle.config` 槽（key = `dsh-agent-message`）把 `showTechnicalDetails` 配置区直接渲染在插件详情页「详细介绍」与「包含的组件」之间，经 `ctx.inject(["configForms"])` 注入的 `ConfigFormController` 读写同一个 settings namespace，`configForms` 缺失时该入口静默不注册。展示插件只通过 `ctx.get("uiConversation")` 可选读取原生图片画廊，并通过 `uiWorkspace` 把发送方 Session ID 导航到前台；服务缺失时静默降级，不影响投递与回执。
 
 全局 `systemPrompt` 不属于核心必需依赖。发送准入应优先由简短、明确的工具描述表达，减少对所有正常对话的持续干扰。
 
